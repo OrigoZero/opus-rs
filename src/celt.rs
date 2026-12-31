@@ -1378,6 +1378,105 @@ pub struct CeltEncoder {
 
     analysis: AnalysisInfo,
     loss_rate: i32,
+
+    /// Constrained-VBR rate control, carried across frames: the bits spent
+    /// past the target so far, the running drift from the target, the offset
+    /// applied to the next frame's base target, and how many frames have fed
+    /// the average (`celt_encoder.c`'s `vbr_reservoir` / `vbr_drift` /
+    /// `vbr_offset` / `vbr_count`).
+    vbr_reservoir: i32,
+    vbr_drift: i32,
+    vbr_offset: i32,
+    vbr_count: i32,
+    /// The long-run average band energy temporal VBR compares a frame against.
+    spec_avg: f32,
+}
+
+/// Variable-bitrate encoding of one CELT frame: `rate` is the frame's target
+/// size in eighth-bits (`bitrate * frame_size / fs << BITRES`, rounded to
+/// nearest) and `bitrate` the rate it was taken from, which the encoder
+/// varies per frame with the frame's content, within the packet the range
+/// coder was given. `constrained` holds the stream to its rate with a
+/// reservoir: the frame is bounded up front by two frames' worth of target
+/// less what the reservoir has spent, and a drift carried across frames
+/// offsets each base target. `hybrid` marks a frame whose SILK layer already
+/// holds the front of the range coder: its target is the CELT layer's share
+/// (`rate` is taken from the bitrate less SILK's), moved by `silk_offset` —
+/// the SILK quantization offset of the frame, below 100 for a tonal frame
+/// and above it for a noisy one.
+#[derive(Clone, Copy, Debug)]
+pub struct CeltVbr {
+    pub rate: i32,
+    pub bitrate: i32,
+    pub constrained: bool,
+    pub hybrid: bool,
+    pub silk_offset: i32,
+}
+
+/// The eighth-bit target of one VBR frame, `compute_vbr` in libopus's
+/// `celt_encoder.c`: the base target moved by the stereo saving, the dynamic
+/// allocation boost, the transient estimate, the floor the signal's depth
+/// puts on it and the temporal VBR term; constrained VBR keeps two thirds of
+/// the movement, and the result never exceeds twice the base. `bitrate` is
+/// the frame's equivalent rate.
+#[allow(clippy::too_many_arguments)]
+fn compute_vbr(
+    mode: &CeltMode,
+    base_target: i32,
+    lm: i32,
+    bitrate: i32,
+    last_coded_bands: i32,
+    channels: i32,
+    intensity: i32,
+    constrained: bool,
+    stereo_saving: f32,
+    tot_boost: i32,
+    tf_estimate: f32,
+    max_depth: f32,
+    temporal_vbr: f32,
+) -> i32 {
+    let nb_ebands = mode.nb_ebands as i32;
+    let e_bands = mode.e_bands;
+    let coded_bands = if last_coded_bands != 0 {
+        last_coded_bands
+    } else {
+        nb_ebands
+    };
+    let mut coded_bins = (e_bands[coded_bands as usize] as i32) << lm;
+    if channels == 2 {
+        coded_bins += (e_bands[intensity.min(coded_bands) as usize] as i32) << lm;
+    }
+
+    let mut target = base_target;
+    if channels == 2 {
+        let coded_stereo_bands = intensity.min(coded_bands);
+        let coded_stereo_dof =
+            ((e_bands[coded_stereo_bands as usize] as i32) << lm) - coded_stereo_bands;
+        let max_frac = 0.8 * coded_stereo_dof as f32 / coded_bins.max(1) as f32;
+        let saving = stereo_saving.min(1.0);
+        target -= (max_frac * target as f32)
+            .min((saving - 0.1) * (coded_stereo_dof << BITRES) as f32) as i32;
+    }
+    target += tot_boost - (19 << lm);
+    let tf_calibration = 0.044f32;
+    target += (2.0 * (tf_estimate - tf_calibration) * target as f32) as i32;
+
+    let bins = (e_bands[nb_ebands as usize - 2] as i32) << lm;
+    let floor_depth = (((channels * bins) << BITRES) as f32 * max_depth) as i32;
+    let floor_depth = floor_depth.max(target >> 2);
+    target = target.min(floor_depth);
+
+    if constrained {
+        target = base_target + (0.67 * (target - base_target) as f32) as i32;
+    }
+
+    if tf_estimate < 0.2 {
+        let amount = 0.0000031 * (96000 - bitrate).clamp(0, 32000) as f32;
+        let tvbr_factor = temporal_vbr * amount;
+        target += (tvbr_factor * target as f32) as i32;
+    }
+
+    target.min(2 * base_target)
 }
 
 const INTEN_THRESHOLDS: [i32; 21] = [
@@ -1679,11 +1778,17 @@ impl CeltEncoder {
 
             analysis: AnalysisInfo::default(),
             loss_rate: 0,
+
+            vbr_reservoir: 0,
+            vbr_drift: 0,
+            vbr_offset: 0,
+            vbr_count: 0,
+            spec_avg: 0.0,
         }
     }
 
     pub fn encode(&mut self, pcm: &[f32], frame_size: usize, rc: &mut RangeCoder) {
-        self.encode_impl(pcm, frame_size, rc, 0, None)
+        self.encode_impl(pcm, frame_size, rc, 0, None, None)
     }
 
     pub fn encode_with_start_band(
@@ -1693,7 +1798,7 @@ impl CeltEncoder {
         rc: &mut RangeCoder,
         start_band: usize,
     ) {
-        self.encode_impl(pcm, frame_size, rc, start_band, None)
+        self.encode_impl(pcm, frame_size, rc, start_band, None, None)
     }
 
     pub fn encode_with_budget(
@@ -1704,7 +1809,24 @@ impl CeltEncoder {
         start_band: usize,
         total_bits: i32,
     ) {
-        self.encode_impl(pcm, frame_size, rc, start_band, Some(total_bits))
+        self.encode_impl(pcm, frame_size, rc, start_band, Some(total_bits), None)
+    }
+
+    /// Encode one frame in variable bitrate: `max_bits` is the most the packet
+    /// may hold, and `vbr` the frame's target. The frame is sized to what its
+    /// content needs around that target under constrained-VBR rate control,
+    /// and the range coder is shrunk to that size, so `rc.storage` reads the
+    /// frame's final byte count once the frame is encoded.
+    pub fn encode_vbr(
+        &mut self,
+        pcm: &[f32],
+        frame_size: usize,
+        rc: &mut RangeCoder,
+        start_band: usize,
+        max_bits: i32,
+        vbr: CeltVbr,
+    ) {
+        self.encode_impl(pcm, frame_size, rc, start_band, Some(max_bits), Some(vbr))
     }
 
     fn encode_impl(
@@ -1714,6 +1836,7 @@ impl CeltEncoder {
         rc: &mut RangeCoder,
         start_band: usize,
         explicit_total_bits: Option<i32>,
+        vbr: Option<CeltVbr>,
     ) {
         let mode = self.mode;
         let channels = self.channels;
@@ -1883,7 +2006,43 @@ impl CeltEncoder {
         let band_log_e = &mut self.w_band_log_e[..nb_ebands * channels];
         crate::bands::amp2log2(mode, start_band, nb_ebands, band_e, band_log_e, channels);
 
-        let total_bits = explicit_total_bits.unwrap_or_else(|| (rc.buf.len() * 8) as i32);
+        let mut total_bits = explicit_total_bits.unwrap_or_else(|| (rc.buf.len() * 8) as i32);
+        // What the per-frame decisions below are sized for: the whole packet
+        // in constant bitrate, the frame's target in variable bitrate.
+        let mut decision_bits = total_bits;
+        // The equivalent rate the intensity, trim and VBR decisions read: the
+        // packet's size in constant bitrate; in VBR the packet's rate or the
+        // stream's bitrate, whichever is lower, less the per-frame overhead.
+        let mut vbr_equiv_rate: Option<i32> = None;
+        let tell0_frac = rc.tell_frac();
+        if let Some(v) = vbr {
+            let tell0 = rc.tell();
+            let nb_filled = (tell0 + 4) >> 3;
+            let mut nb_compressed = (total_bits >> 3).min(1275);
+            let c = channels as i32;
+            let overhead = (40 * c + 20) * ((400 >> lm) - 50);
+            vbr_equiv_rate = Some(
+                (((nb_compressed * 8 * 50) << (3 - lm as i32)) - overhead).min(v.bitrate - overhead),
+            );
+            // Constrained VBR bounds the packet up front, so the bust
+            // prevention below triggers against what the frame may really use:
+            // at most two frames' worth of target, less what the reservoir has
+            // already spent.
+            if v.constrained {
+                let nb_available = nb_compressed - nb_filled;
+                let max_allowed = (if tell0 == 1 { 2 } else { 0 })
+                    .max((v.rate + v.rate - self.vbr_reservoir) >> (BITRES + 3))
+                    .min(nb_available);
+                if max_allowed < nb_available {
+                    nb_compressed = nb_filled + max_allowed;
+                }
+            }
+            if (nb_compressed as u32) < rc.storage {
+                rc.shrink(nb_compressed as u32);
+            }
+            total_bits = nb_compressed * 8;
+            decision_bits = total_bits.min(v.rate >> BITRES);
+        }
         self.w_error[..nb_ebands * channels].fill(0.0);
         let error = &mut self.w_error[..nb_ebands * channels];
 
@@ -1945,6 +2104,37 @@ impl CeltEncoder {
             );
         }
 
+        // Temporal VBR (a frame louder than the running average gets more of
+        // the rate) and the depth of the signal above the noise floor, both
+        // read off this frame's band energies for the VBR target below.
+        let mut temporal_vbr = 0.0f32;
+        let mut max_depth = -31.9f32;
+        if let Some(v) = vbr {
+            for c in 0..channels {
+                for i in start_band..nb_ebands {
+                    let noise_floor = 0.0625 * mode.log_n[i] as f32 + 0.5 + (9.0 - 24.0)
+                        - mode.e_means[i]
+                        + 0.0062 * ((i + 5) * (i + 5)) as f32;
+                    max_depth = max_depth.max(band_log_e[c * nb_ebands + i] - noise_floor);
+                }
+            }
+            if !v.hybrid {
+                let offset = if short_blocks { 0.5 * lm as f32 } else { 0.0 };
+                let mut follow = -10.0f32;
+                let mut frame_avg = 0.0f32;
+                for i in start_band..nb_ebands {
+                    follow = (follow - 1.0).max(band_log_e[i] - offset);
+                    if channels == 2 {
+                        follow = follow.max(band_log_e[i + nb_ebands] - offset);
+                    }
+                    frame_avg += follow;
+                }
+                frame_avg /= (nb_ebands - start_band) as f32;
+                temporal_vbr = (frame_avg - self.spec_avg).clamp(-1.5, 3.0);
+                self.spec_avg += 0.02 * temporal_vbr;
+            }
+        }
+
         let intra_ener = if self.complexity >= 4 {
             false
         } else {
@@ -1973,7 +2163,7 @@ impl CeltEncoder {
         );
         self.w_tf_res[..nb_ebands].fill(0);
         let tf_res = &mut self.w_tf_res[..nb_ebands];
-        let effective_bytes = ((total_bits / 8) as usize).max(1);
+        let effective_bytes = ((decision_bits / 8) as usize).max(1);
         let lambda = 80.max(20480 / effective_bytes + 2) as i32;
 
         let tf_select = if self.complexity >= 2 && effective_bytes >= 15 * channels {
@@ -2009,7 +2199,7 @@ impl CeltEncoder {
         };
 
         let mut stereo_saving = 0.0f32;
-        let equiv_rate = (total_bits * 48000) / frame_size as i32;
+        let equiv_rate = vbr_equiv_rate.unwrap_or((decision_bits * 48000) / frame_size as i32);
         if channels == 2 {
             self.intensity = hysteresis_decision(
                 equiv_rate / 1000,
@@ -2127,6 +2317,95 @@ impl CeltEncoder {
         );
         if rc.tell_frac() + (6 << BITRES) <= total_bits_bitres - total_boost {
             rc.encode_icdf(alloc_trim, &TRIM_ICDF, 7);
+        }
+
+        // Variable bitrate: size this frame. The target is the base rate moved
+        // by what this frame's content asks for (`compute_vbr`, or the
+        // hybrid layer's tonality and transient terms), plus what is already
+        // written; the frame takes at least what it has used and can still
+        // finish, and at most the packet. In constrained VBR the miss against
+        // the rate feeds the drift that offsets the next frame's base, and a
+        // reservoir run dry lends the frame the bits it is owed.
+        if let Some(v) = vbr {
+            let lm_diff = mode.max_lm as i32 - lm as i32;
+            let nb_compressed = (total_bits >> 3).min(1275 >> (3 - lm as i32));
+            let c = channels as i32;
+            let mut base_target = if v.hybrid {
+                0.max(v.rate - ((9 * c + 4) << BITRES))
+            } else {
+                v.rate - ((40 * c + 20) << BITRES)
+            };
+            if v.constrained {
+                base_target += self.vbr_offset >> lm_diff;
+            }
+            let mut target = if v.hybrid {
+                let mut t = base_target;
+                // Tonal frames (offset below 100) need more bits than noisy
+                // ones (above 100).
+                if v.silk_offset < 100 {
+                    t += (12 << BITRES) >> (3 - lm as i32);
+                }
+                if v.silk_offset > 100 {
+                    t -= (18 << BITRES) >> (3 - lm as i32);
+                }
+                t += ((tf_estimate - 0.25) * (50 << BITRES) as f32) as i32;
+                if tf_estimate > 0.7 {
+                    t = t.max(50 << BITRES);
+                }
+                t
+            } else {
+                compute_vbr(
+                    mode,
+                    base_target,
+                    lm as i32,
+                    equiv_rate,
+                    self.last_coded_bands,
+                    c,
+                    self.intensity,
+                    v.constrained,
+                    stereo_saving,
+                    total_boost,
+                    tf_estimate,
+                    max_depth,
+                    temporal_vbr,
+                )
+            };
+            let tell_frac = rc.tell_frac();
+            target += tell_frac;
+            let mut min_allowed =
+                ((tell_frac + total_boost + (1 << (BITRES + 3)) - 1) >> (BITRES + 3)) + 2;
+            if v.hybrid {
+                min_allowed = min_allowed.max(
+                    (tell0_frac + (37 << BITRES) + total_boost + (1 << (BITRES + 3)) - 1)
+                        >> (BITRES + 3),
+                );
+            }
+            let mut nb_available = ((target + (1 << (BITRES + 2))) >> (BITRES + 3))
+                .max(min_allowed)
+                .min(nb_compressed);
+            let delta = target - v.rate;
+            let spent = nb_available << (BITRES + 3);
+
+            let alpha = if self.vbr_count < 970 {
+                self.vbr_count += 1;
+                1.0 / (self.vbr_count + 20) as f32
+            } else {
+                0.001
+            };
+            if v.constrained {
+                self.vbr_reservoir += spent - v.rate;
+                self.vbr_drift += (alpha
+                    * ((delta * (1 << lm_diff)) - self.vbr_offset - self.vbr_drift) as f32)
+                    as i32;
+                self.vbr_offset = -self.vbr_drift;
+                if self.vbr_reservoir < 0 {
+                    nb_available += (-self.vbr_reservoir) / (8 << BITRES);
+                    self.vbr_reservoir = 0;
+                }
+            }
+            let nb_compressed = nb_compressed.min(nb_available);
+            rc.shrink(nb_compressed as u32);
+            total_bits = nb_compressed * 8;
         }
 
         let mut intensity = self.intensity;

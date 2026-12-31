@@ -54,7 +54,18 @@ enum OpusMode {
     CeltOnly,
 }
 
+/// How the payload of the last frame an [`OpusEncoder`] wrote divides between
+/// its layers, in bytes past the TOC: what the SILK layer's range-coded data
+/// reached, and the rest of the payload, which the CELT layer coded. A
+/// CELT-only frame is all CELT; a SILK-only frame is reported as all SILK.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FrameLayers {
+    pub silk_bytes: usize,
+    pub celt_bytes: usize,
+}
+
 pub struct OpusEncoder {
+    last_frame_layers: FrameLayers,
     celt_enc: CeltEncoder,
     silk_enc: Box<SilkEncoderState>,
     application: Application,
@@ -277,6 +288,7 @@ impl OpusEncoder {
         let variable_hp_smth2_q15 = silk_lin2log(60) << 8;
 
         Ok(Self {
+            last_frame_layers: FrameLayers::default(),
             celt_enc,
             silk_enc,
             application,
@@ -305,6 +317,13 @@ impl OpusEncoder {
             down_1_3_state: silk::resampler::SilkResamplerDown1_3::default(),
             rc: RangeCoder::new_encoder(1),
         })
+    }
+
+    /// How the payload of the last frame this encoder wrote divides between
+    /// its SILK and CELT layers.
+    #[must_use]
+    pub const fn last_frame_layers(&self) -> FrameLayers {
+        self.last_frame_layers
     }
 
     pub fn enable_hybrid_mode(&mut self) -> Result<(), &'static str> {
@@ -413,7 +432,16 @@ impl OpusEncoder {
         let cbr_bytes = ((target_bits + 4) / 8) as usize;
         let max_data_bytes = output.len();
 
-        let n_bytes = cbr_bytes.min(max_data_bytes).max(1);
+        // A CELT or hybrid frame in variable bitrate is given the whole packet
+        // (at most 1275 bytes past the TOC) and sizes itself; SILK-only VBR
+        // sizes itself within the constant-bitrate budget.
+        let celt_vbr = !self.use_cbr && mode != OpusMode::SilkOnly;
+        let n_bytes = if celt_vbr {
+            max_data_bytes.min(1276).max(2)
+        } else {
+            cbr_bytes.min(max_data_bytes).max(1)
+        };
+        let cbr_n_bytes = cbr_bytes.min(max_data_bytes).max(1);
 
         let init_rc_size = n_bytes - 1;
         self.rc.reset_for_encode(init_rc_size as u32);
@@ -427,7 +455,8 @@ impl OpusEncoder {
 
             let frame_ms = (frame_size as i32 * 1000) / self.sampling_rate;
             if !self.silk_initialized || self.silk_enc.s_cmn.fs_khz != silk_fs_khz {
-                let silk_init_bitrate = (((n_bytes - 1) * 8) as i64 * self.sampling_rate as i64
+                let silk_init_bitrate = (((cbr_n_bytes - 1) * 8) as i64
+                    * self.sampling_rate as i64
                     / frame_size as i64) as i32;
                 silk_control_encoder(
                     &mut self.silk_enc,
@@ -637,6 +666,13 @@ impl OpusEncoder {
             0
         };
 
+        // What the SILK layer occupies of this frame's payload, before CELT.
+        let silk_layer_bytes = if mode == OpusMode::Hybrid {
+            ((self.rc.tell() + 7) >> 3) as usize
+        } else {
+            0
+        };
+
         if mode == OpusMode::CeltOnly || mode == OpusMode::Hybrid {
             self.celt_enc.complexity = self.complexity;
             let start_band = if mode == OpusMode::Hybrid { 17 } else { 0 };
@@ -656,13 +692,51 @@ impl OpusEncoder {
             };
 
             if self.rc.tell() <= total_packet_bits {
-                self.celt_enc.encode_with_budget(
-                    celt_input,
-                    frame_size,
-                    &mut self.rc,
-                    start_band,
-                    total_packet_bits,
-                );
+                if celt_vbr {
+                    // The CELT layer's own target: the whole bitrate, or in
+                    // hybrid what the SILK layer's share leaves of it.
+                    let celt_bitrate = if mode == OpusMode::Hybrid {
+                        let frame20ms = frame_size as i32 * 1000 / self.sampling_rate >= 20;
+                        self.bitrate_bps - compute_silk_rate_for_hybrid(self.bitrate_bps, frame20ms)
+                    } else {
+                        self.bitrate_bps
+                    };
+                    // The frame's target in eighth-bits, rounded to nearest.
+                    let den = (self.sampling_rate >> rate::BITRES) as i64;
+                    let vbr_rate = ((celt_bitrate.max(0) as i64 * frame_size as i64 + (den >> 1))
+                        / den) as i32;
+                    // Hybrid runs unconstrained: the CELT layer takes its share
+                    // of what is left once SILK has coded, with no reservoir.
+                    let hybrid = mode == OpusMode::Hybrid;
+                    let indices = &self.silk_enc.s_cmn.indices;
+                    let silk_offset = i32::from(
+                        silk::tables::SILK_QUANTIZATION_OFFSETS_Q10
+                            [(indices.signal_type >> 1) as usize]
+                            [indices.quant_offset_type as usize],
+                    );
+                    self.celt_enc.encode_vbr(
+                        celt_input,
+                        frame_size,
+                        &mut self.rc,
+                        start_band,
+                        total_packet_bits,
+                        celt::CeltVbr {
+                            rate: vbr_rate,
+                            bitrate: celt_bitrate,
+                            constrained: !hybrid,
+                            hybrid,
+                            silk_offset,
+                        },
+                    );
+                } else {
+                    self.celt_enc.encode_with_budget(
+                        celt_input,
+                        frame_size,
+                        &mut self.rc,
+                        start_band,
+                        total_packet_bits,
+                    );
+                }
             }
         }
 
@@ -681,6 +755,7 @@ impl OpusEncoder {
             };
 
             let silk_len = ret;
+            self.last_frame_layers = FrameLayers { silk_bytes: silk_len, celt_bytes: 0 };
 
             if !self.use_cbr || silk_len + 1 >= target_total {
                 // VBR or payload fills the target: simple code 0 packet
@@ -724,10 +799,16 @@ impl OpusEncoder {
             return Ok(target_total.min(output.len()));
         }
 
-        let payload_len = n_bytes - 1;
+        // The range coder's storage is the frame's payload: the packet it was
+        // given in constant bitrate, what the frame sized itself to in VBR.
+        let payload_len = (self.rc.storage as usize).min(n_bytes - 1);
         output[1..1 + payload_len].copy_from_slice(&self.rc.buf[..payload_len]);
         self.prev_enc_mode = Some(mode);
-        Ok(n_bytes)
+        self.last_frame_layers = FrameLayers {
+            silk_bytes: silk_layer_bytes,
+            celt_bytes: payload_len.saturating_sub(silk_layer_bytes),
+        };
+        Ok(payload_len + 1)
     }
 }
 
