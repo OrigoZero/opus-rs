@@ -52,6 +52,7 @@ fn test_celt_multi_frame_code_0_and_1() {
 
     let mut enc = OpusEncoder::new(sr, ch, Application::RestrictedLowDelay).unwrap();
     enc.bitrate_bps = 64000;
+    enc.use_cbr = true;
 
     let pcm0 = make_sine(440.0, sr, fs, ch, 0);
     let pcm1 = make_sine(440.0, sr, fs, ch, 1);
@@ -107,11 +108,11 @@ fn test_celt_multi_frame_code_2() {
     let toc2 = (pkt0[0] & 0xFC) | 0x02;
     let first_len = payload0.len();
     let mut c2 = vec![toc2];
-    if first_len < 128 {
+    if first_len < 252 {
         c2.push(first_len as u8);
     } else {
-        c2.push(0x80 | (first_len >> 8) as u8);
-        c2.push(first_len as u8);
+        c2.push((252 + (first_len & 3)) as u8);
+        c2.push(((first_len - 252) >> 2) as u8);
     }
     c2.extend_from_slice(payload0);
     c2.extend_from_slice(payload1);
@@ -133,6 +134,7 @@ fn test_celt_multi_frame_code_3_with_padding() {
 
     let mut enc = OpusEncoder::new(sr, ch, Application::RestrictedLowDelay).unwrap();
     enc.bitrate_bps = 64000;
+    enc.use_cbr = true;
 
     let pcm0 = make_sine(440.0, sr, fs, ch, 0);
     let pcm1 = make_sine(660.0, sr, fs, ch, 1);
@@ -189,12 +191,12 @@ fn test_celt_multi_frame_code_3_self_delimiting() {
     let toc3 = (pkt0[0] & 0xFC) | 0x03;
     let len0 = payload0.len();
     let mut c3 = vec![toc3];
-    c3.push(0x02);
-    if len0 < 128 {
+    c3.push(0x82);
+    if len0 < 252 {
         c3.push(len0 as u8);
     } else {
-        c3.push(0x80 | (len0 >> 8) as u8);
-        c3.push(len0 as u8);
+        c3.push((252 + (len0 & 3)) as u8);
+        c3.push(((len0 - 252) >> 2) as u8);
     }
     c3.extend_from_slice(payload0);
     c3.extend_from_slice(payload1);
@@ -245,6 +247,7 @@ fn test_hybrid_multi_frame_roundtrip() {
 
     let mut enc = OpusEncoder::new(sr, ch, Application::Audio).unwrap();
     enc.bitrate_bps = 64000;
+    enc.use_cbr = true;
 
     let pcm0 = make_sine(440.0, sr, fs, ch, 0);
     let pcm1 = make_sine(660.0, sr, fs, ch, 1);
@@ -298,11 +301,11 @@ fn test_multi_frame_code_2_unequal_payloads() {
     let toc2 = (pkt_sil[0] & 0xFC) | 0x02;
     let first_len = payload_sil.len();
     let mut c2 = vec![toc2];
-    if first_len < 128 {
+    if first_len < 252 {
         c2.push(first_len as u8);
     } else {
-        c2.push(0x80 | (first_len >> 8) as u8);
-        c2.push(first_len as u8);
+        c2.push((252 + (first_len & 3)) as u8);
+        c2.push(((first_len - 252) >> 2) as u8);
     }
     c2.extend_from_slice(payload_sil);
     c2.extend_from_slice(payload_tone);
@@ -325,6 +328,7 @@ fn test_multi_frame_all_codes_stereo() {
 
     let mut enc = OpusEncoder::new(sr, ch, Application::Audio).unwrap();
     enc.bitrate_bps = 96000;
+    enc.use_cbr = true;
 
     let pcm0 = make_sine(440.0, sr, fs, ch, 0);
     let pcm1 = make_sine(660.0, sr, fs, ch, 1);
@@ -353,11 +357,11 @@ fn test_multi_frame_all_codes_stereo() {
     // Code 2
     let first_len = payload0.len();
     let mut c2 = vec![base_toc | 0x02];
-    if first_len < 128 {
+    if first_len < 252 {
         c2.push(first_len as u8);
     } else {
-        c2.push(0x80 | (first_len >> 8) as u8);
-        c2.push(first_len as u8);
+        c2.push((252 + (first_len & 3)) as u8);
+        c2.push(((first_len - 252) >> 2) as u8);
     }
     c2.extend_from_slice(payload0);
     c2.extend_from_slice(payload1);
@@ -387,12 +391,12 @@ fn test_multi_frame_all_codes_stereo() {
     // Code 3 self-delimiting
     let len0 = payload0.len();
     let mut c3s = vec![base_toc | 0x03];
-    c3s.push(0x02);
-    if len0 < 128 {
+    c3s.push(0x82);
+    if len0 < 252 {
         c3s.push(len0 as u8);
     } else {
-        c3s.push(0x80 | (len0 >> 8) as u8);
-        c3s.push(len0 as u8);
+        c3s.push((252 + (len0 & 3)) as u8);
+        c3s.push(((len0 - 252) >> 2) as u8);
     }
     c3s.extend_from_slice(payload0);
     c3s.extend_from_slice(payload1);
