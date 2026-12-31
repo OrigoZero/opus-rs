@@ -918,130 +918,8 @@ impl OpusDecoder {
             return Err("Channel count mismatch between packet and decoder");
         }
 
-        let code = toc & 0x03;
-        let frame_count: usize;
-        let frame_payloads: Vec<&[u8]>;
-
-        match code {
-            0 => {
-                frame_count = 1;
-                frame_payloads = vec![&input[1..]];
-            }
-            1 => {
-                frame_count = 2;
-                let half = (input.len() - 1) / 2;
-                if half == 0 {
-                    return Err("Code 1: empty frame");
-                }
-                frame_payloads = vec![&input[1..1 + half], &input[1 + half..]];
-            }
-            2 => {
-                frame_count = 2;
-                let data = &input[1..];
-                if data.is_empty() {
-                    return Err("Code 2 packet has no data");
-                }
-                let (first_len, header_size) = if data[0] & 0x80 != 0 {
-                    if data.len() < 2 {
-                        return Err("Code 2 packet too short for 2-byte length");
-                    }
-                    (((data[0] & 0x7F) as usize) << 8 | data[1] as usize, 2)
-                } else {
-                    (data[0] as usize, 1)
-                };
-                if header_size + first_len > data.len() {
-                    return Err("Code 2: first frame size exceeds packet");
-                }
-                frame_payloads = vec![
-                    &data[header_size..header_size + first_len],
-                    &data[header_size + first_len..],
-                ];
-            }
-            3 => {
-                if input.len() < 2 {
-                    return Err("Code 3 packet too short");
-                }
-                let count_byte = input[1];
-                let n_frames = (count_byte & 0x3F) as usize;
-                if n_frames < 1 || n_frames > 48 {
-                    return Err("Code 3: invalid frame count");
-                }
-                frame_count = n_frames;
-                let padding_flag = (count_byte & 0x40) != 0;
-
-                if padding_flag {
-                    let mut ptr = 2usize;
-                    let mut pad_len = 0usize;
-                    loop {
-                        if ptr >= input.len() {
-                            return Err("Padding overflow");
-                        }
-                        let p = input[ptr] as usize;
-                        ptr += 1;
-                        if p == 255 {
-                            pad_len += 254;
-                        } else {
-                            pad_len += p;
-                            break;
-                        }
-                    }
-
-                    let end = input.len().saturating_sub(pad_len);
-                    if ptr > end {
-                        return Err("Padding exceeds packet");
-                    }
-                    let compressed = &input[ptr..end];
-                    let frame_len = compressed.len() / frame_count;
-                    if frame_len == 0 {
-                        return Err("Code 3 with padding: empty frame");
-                    }
-                    frame_payloads = compressed.chunks(frame_len).collect();
-                    if frame_payloads.len() != frame_count {
-                        return Err("Code 3: frame count mismatch");
-                    }
-                } else {
-                    // Self-delimiting format:
-                    // - Single frame: no length prefix, remaining data is the frame
-                    // - Multi-frame: lengths for all frames except the last
-                    let mut payload_ptr = 2usize;
-                    if frame_count == 1 {
-                        frame_payloads = vec![&input[payload_ptr..]];
-                    } else {
-                        let mut payloads = Vec::with_capacity(frame_count);
-                        for _f in 0..frame_count - 1 {
-                            if payload_ptr >= input.len() {
-                                return Err("Code 3: unexpected end in self-delimiting header");
-                            }
-                            let (frame_len, header_bytes) = if input[payload_ptr] & 0x80 != 0 {
-                                if payload_ptr + 2 > input.len() {
-                                    return Err("Code 3: short frame length");
-                                }
-                                (
-                                    ((input[payload_ptr] & 0x7F) as usize) << 8
-                                        | input[payload_ptr + 1] as usize,
-                                    2,
-                                )
-                            } else {
-                                (input[payload_ptr] as usize, 1)
-                            };
-                            payload_ptr += header_bytes;
-                            if payload_ptr + frame_len > input.len() {
-                                return Err("Code 3: frame length exceeds packet");
-                            }
-                            payloads.push(&input[payload_ptr..payload_ptr + frame_len]);
-                            payload_ptr += frame_len;
-                        }
-                        // Last frame: no length prefix, remaining data
-                        if payload_ptr > input.len() {
-                            return Err("Code 3: no data for last frame");
-                        }
-                        payloads.push(&input[payload_ptr..]);
-                        frame_payloads = payloads;
-                    }
-                }
-            }
-            _ => unreachable!(),
-        }
+        let frame_payloads = split_frames(input)?;
+        let frame_count = frame_payloads.len();
 
         // How many samples a frame of this packet holds is the packet's own
         // property, spelled in its TOC byte; `frame_size` is how many the
@@ -1369,6 +1247,82 @@ impl OpusDecoder {
             return top.saturating_sub(2 * trim).max(1);
         }
         top
+    }
+}
+
+/// The length of a frame written ahead of it (RFC 6716 3.2.1), and what
+/// follows: one byte up to 251, then two.
+fn read_frame_length(data: &[u8]) -> Option<(usize, &[u8])> {
+    match data {
+        [first, rest @ ..] if *first < 252 => Some((usize::from(*first), rest)),
+        [first, second, rest @ ..] => Some((usize::from(*second) * 4 + usize::from(*first), rest)),
+        _ => None,
+    }
+}
+
+/// The frames a packet holds, as its last two TOC bits say they are laid out
+/// (RFC 6716 3.2).
+fn split_frames(input: &[u8]) -> Result<Vec<&[u8]>, &'static str> {
+    let (toc, data) = input.split_first().ok_or("Input packet empty")?;
+    match toc & 0x03 {
+        0 => Ok(vec![data]),
+        1 => {
+            if data.is_empty() || data.len() % 2 != 0 {
+                return Err("Code 1: the two frames are not the same length");
+            }
+            Ok(data.chunks_exact(data.len() / 2).collect())
+        }
+        2 => {
+            let (first, rest) = read_frame_length(data).ok_or("Code 2 packet has no frame length")?;
+            if first > rest.len() {
+                return Err("Code 2: first frame size exceeds packet");
+            }
+            Ok(vec![&rest[..first], &rest[first..]])
+        }
+        _ => {
+            let (layout, mut data) = data.split_first().ok_or("Code 3 packet too short")?;
+            let count = usize::from(layout & 0x3F);
+            if !(1..=48).contains(&count) {
+                return Err("Code 3: invalid frame count");
+            }
+            if layout & 0x40 != 0 {
+                let mut padding = 0usize;
+                loop {
+                    let (more, rest) = data.split_first().ok_or("Padding overflow")?;
+                    data = rest;
+                    if *more < 255 {
+                        padding += usize::from(*more);
+                        break;
+                    }
+                    padding += 254;
+                }
+                data = &data[..data.len().checked_sub(padding).ok_or("Padding exceeds packet")?];
+            }
+            let mut frames = Vec::with_capacity(count);
+            if layout & 0x80 != 0 {
+                let mut lengths = Vec::with_capacity(count);
+                for _ in 1..count {
+                    let (length, rest) = read_frame_length(data).ok_or("Code 3: short frame length")?;
+                    lengths.push(length);
+                    data = rest;
+                }
+                for length in lengths {
+                    if length > data.len() {
+                        return Err("Code 3: frame length exceeds packet");
+                    }
+                    let (frame, rest) = data.split_at(length);
+                    frames.push(frame);
+                    data = rest;
+                }
+                frames.push(data);
+            } else {
+                if data.is_empty() || data.len() % count != 0 {
+                    return Err("Code 3: the frames are not the same length");
+                }
+                frames.extend(data.chunks_exact(data.len() / count));
+            }
+            Ok(frames)
+        }
     }
 }
 
