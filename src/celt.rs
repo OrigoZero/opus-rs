@@ -2441,6 +2441,15 @@ impl CeltDecoder {
         self.decode_impl_from_rc(rc, total_bits, frame_size, pcm, start_band, end_band)
     }
 
+    /// Whether this decoder's mode lays a frame of `frame_size` samples per
+    /// channel out in bands. The mode's band edges, MDCT tables and bit
+    /// allocation are all addressed through the shift that carries its short
+    /// MDCT up to the frame, so a frame the mode reaches by no such shift has
+    /// no layout to be decoded into and is refused before decoding starts.
+    pub fn addresses_frame_size(&self, frame_size: usize) -> bool {
+        (0..=self.mode.max_lm).any(|lm| (self.mode.short_mdct_size << lm) == frame_size)
+    }
+
     fn decode_impl(
         &mut self,
         compressed: &[u8],

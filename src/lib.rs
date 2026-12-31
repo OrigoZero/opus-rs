@@ -757,6 +757,18 @@ pub struct OpusDecoder {
     w_celt_out: Vec<f32>,
 }
 
+/// Samples per channel the decoder's per-frame scratch holds — 120 ms at
+/// 48 kHz, which leaves room above the 60 ms longest frame a TOC names. A frame
+/// size read off a packet is held against this before any of that scratch is
+/// sliced.
+const MAX_FRAME_SAMPLES: usize = 5760;
+
+/// Samples per channel the longest SILK frame holds in SILK's own internal
+/// domain: 60 ms at the 16 kHz wideband rate. SILK decodes at its internal rate
+/// and the result is resampled up to the decoder's rate afterwards, so its
+/// scratch is cut to this rather than to `MAX_FRAME_SAMPLES`.
+const MAX_SILK_INTERNAL_SAMPLES: usize = 960;
+
 impl OpusDecoder {
     pub fn new(sampling_rate: i32, channels: usize) -> Result<Self, &'static str> {
         Self::with_celt_mode(sampling_rate, channels, modes::default_mode())
@@ -796,12 +808,12 @@ impl OpusDecoder {
             prev_internal_rate: 0,
             hybrid_skip_celt: false,
 
-            w_pcm_i16: vec![0i16; 640],
+            w_pcm_i16: vec![0i16; MAX_SILK_INTERNAL_SAMPLES * channels],
 
-            w_silk_out: vec![0.0f32; 5760 * channels],
-            w_pcm_resampled: vec![0i16; 5760 * channels],
-            w_celt_planar: vec![0.0f32; 5760 * channels],
-            w_celt_out: vec![0.0f32; 5760 * channels],
+            w_silk_out: vec![0.0f32; MAX_FRAME_SAMPLES * channels],
+            w_pcm_resampled: vec![0i16; MAX_FRAME_SAMPLES * channels],
+            w_celt_planar: vec![0.0f32; MAX_FRAME_SAMPLES * channels],
+            w_celt_out: vec![0.0f32; MAX_FRAME_SAMPLES * channels],
         })
     }
 
@@ -950,11 +962,43 @@ impl OpusDecoder {
             _ => unreachable!(),
         }
 
-        self.frame_size = frame_size;
+        // How many samples a frame of this packet holds is the packet's own
+        // property, spelled in its TOC byte; `frame_size` is how many the
+        // caller has room for. Reading the size off the packet and holding it
+        // against the caller's room is what keeps every buffer below — the
+        // caller's output, the CELT frame size, the SILK internal frame — inside
+        // the space that was actually allocated for it.
+        let sub_frame_size = frame_size_from_toc(toc, self.sampling_rate)
+            .ok_or("Packet frame duration is not expressible at this sample rate")?;
+        if sub_frame_size == 0 {
+            return Err("Packet declares a frame of no samples");
+        }
+        if sub_frame_size > MAX_FRAME_SAMPLES {
+            return Err("Packet frame is longer than the decoder decodes");
+        }
+        // The CELT layer addresses its bands, MDCT tables and bit allocation
+        // through the shift that carries its mode's short MDCT up to the frame,
+        // so a frame it reaches by no such shift has no layout to decode into.
+        // Which frames those are follows from the decoder's rate: a 20 ms CELT
+        // frame is 960 samples at 48 kHz and 320 at 16 kHz, and only the first
+        // is a frame this mode lays out.
+        if matches!(mode, OpusMode::CeltOnly | OpusMode::Hybrid)
+            && !self.celt_dec.addresses_frame_size(sub_frame_size)
+        {
+            return Err("Packet frame duration has no band layout at this sample rate");
+        }
+        let total_frame_size = sub_frame_size
+            .checked_mul(frame_count)
+            .ok_or("Packet frame count overflows its duration")?;
+        let room = frame_size.min(output.len() / self.channels);
+        if total_frame_size > room {
+            return Err("Output buffer too small for the packet's duration");
+        }
+
+        self.frame_size = total_frame_size;
         self.bandwidth = bandwidth;
         self.stream_channels = packet_channels;
 
-        let sub_frame_size = frame_size / frame_count;
         let sub_output_len = sub_frame_size * self.channels;
 
         match mode {
@@ -979,7 +1023,9 @@ impl OpusDecoder {
                 for (fi, payload) in frame_payloads.iter().enumerate() {
                     let mut rc = RangeCoder::new_decoder(payload);
                     let pcm_i16_len = internal_frame_size * self.channels;
-                    debug_assert!(pcm_i16_len <= self.w_pcm_i16.len());
+                    if pcm_i16_len > self.w_pcm_i16.len() {
+                        return Err("SILK frame is longer than the decoder's internal scratch");
+                    }
 
                     let ret = {
                         let (silk_dec, pcm_i16) = (&mut self.silk_dec, &mut self.w_pcm_i16);
@@ -998,6 +1044,9 @@ impl OpusDecoder {
                     }
 
                     let decoded_samples = ret as usize;
+                    if decoded_samples > pcm_i16_len {
+                        return Err("SILK reported more samples than the frame it was given");
+                    }
                     let out_start = fi * sub_output_len;
 
                     // SILK only decodes channel 0 (mono). For multi-channel output,
@@ -1017,7 +1066,6 @@ impl OpusDecoder {
                         let ratio = self.sampling_rate as f64 / internal_sample_rate as f64;
                         let out_len =
                             ((decoded_samples as f64 * ratio) as usize).min(sub_frame_size);
-                        debug_assert!(out_len <= self.w_pcm_resampled.len());
                         {
                             let (silk_res, pcm_i16, pcm_out) = (
                                 &mut self.silk_resampler,
@@ -1043,7 +1091,7 @@ impl OpusDecoder {
                     }
                 }
                 self.prev_mode = Some(OpusMode::SilkOnly);
-                Ok(frame_size)
+                Ok(total_frame_size)
             }
 
             OpusMode::CeltOnly => {
@@ -1054,11 +1102,7 @@ impl OpusDecoder {
                     let total_bits = (payload.len() * 8) as i32;
                     let needed = sub_frame_size * self.channels;
                     let out_start = fi * needed;
-                    let out_end = (out_start + needed).min(output.len());
-
-                    if output.len() < out_end {
-                        return Err("Output buffer too small");
-                    }
+                    let out_end = out_start + needed;
 
                     if self.channels == 1 {
                         self.celt_dec.decode_from_range_coder_with_band_range(
@@ -1091,7 +1135,7 @@ impl OpusDecoder {
                     }
                 }
                 self.prev_mode = Some(OpusMode::CeltOnly);
-                Ok(frame_size)
+                Ok(total_frame_size)
             }
 
             OpusMode::Hybrid => {
@@ -1111,7 +1155,9 @@ impl OpusDecoder {
                 for (fi, payload) in frame_payloads.iter().enumerate() {
                     let mut rc = RangeCoder::new_decoder(payload);
                     let pcm_silk_i16_len = internal_frame_size * self.channels;
-                    debug_assert!(pcm_silk_i16_len <= self.w_pcm_i16.len());
+                    if pcm_silk_i16_len > self.w_pcm_i16.len() {
+                        return Err("SILK frame is longer than the decoder's internal scratch");
+                    }
 
                     let ret = {
                         let (silk_dec, pcm_i16) = (&mut self.silk_dec, &mut self.w_pcm_i16);
@@ -1133,6 +1179,9 @@ impl OpusDecoder {
                     self.w_silk_out[..silk_out_len].fill(0.0);
                     if ret > 0 {
                         let decoded_samples = ret as usize;
+                        if decoded_samples > pcm_silk_i16_len {
+                            return Err("SILK reported more samples than the frame it was given");
+                        }
                         // SILK only decodes channel 0 (mono). For multi-channel output,
                         // replicate the mono samples to every channel in w_silk_out.
                         if self.sampling_rate == internal_sample_rate {
@@ -1150,7 +1199,6 @@ impl OpusDecoder {
                             let ratio = self.sampling_rate as f64 / internal_sample_rate as f64;
                             let out_len =
                                 ((decoded_samples as f64 * ratio) as usize).min(sub_frame_size);
-                            debug_assert!(out_len <= self.w_pcm_resampled.len());
                             {
                                 let (silk_res, pcm_i16, pcm_resampled) = (
                                     &mut self.silk_resampler,
@@ -1212,14 +1260,13 @@ impl OpusDecoder {
                     }
 
                     let out_start = fi * silk_out_len;
-                    let total = silk_out_len.min(output.len() - out_start);
-                    for j in 0..total {
+                    for j in 0..silk_out_len {
                         output[out_start + j] =
                             (self.w_silk_out[j] + self.w_celt_out[j]).clamp(-1.0, 1.0);
                     }
                 }
                 self.prev_mode = Some(OpusMode::Hybrid);
-                Ok(frame_size)
+                Ok(total_frame_size)
             }
         }
     }
@@ -1368,31 +1415,30 @@ fn channels_from_toc(toc: u8) -> usize {
     if toc & 0x04 != 0 { 2 } else { 1 }
 }
 
+/// Samples per channel one frame of the packet this TOC byte heads decodes to
+/// at `sampling_rate`. `None` when the rate cannot express the frame duration
+/// the TOC names — a CELT period of 2.5 ms at 12 kHz, say.
+fn frame_size_from_toc(toc: u8, sampling_rate: i32) -> Option<usize> {
+    let mode = mode_from_toc(toc);
+    match mode {
+        OpusMode::CeltOnly => {
+            let period = ((toc >> 3) & 0x03) as i32;
+            let frame_rate = 400 >> period;
+            if frame_rate == 0 || sampling_rate % frame_rate != 0 {
+                return None;
+            }
+            Some((sampling_rate / frame_rate) as usize)
+        }
+        OpusMode::SilkOnly | OpusMode::Hybrid => {
+            let duration_ms = frame_duration_ms_from_toc(toc);
+            Some((sampling_rate as i64 * duration_ms as i64 / 1000) as usize)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn frame_size_from_toc(toc: u8, sampling_rate: i32) -> Option<usize> {
-        let mode = mode_from_toc(toc);
-        match mode {
-            OpusMode::CeltOnly => {
-                let period = ((toc >> 3) & 0x03) as i32;
-                let frame_rate = 400 >> period;
-                if frame_rate == 0 || sampling_rate % frame_rate != 0 {
-                    return None;
-                }
-                Some((sampling_rate / frame_rate) as usize)
-            }
-            OpusMode::SilkOnly => {
-                let duration_ms = frame_duration_ms_from_toc(toc);
-                Some((sampling_rate as i64 * duration_ms as i64 / 1000) as usize)
-            }
-            OpusMode::Hybrid => {
-                let duration_ms = frame_duration_ms_from_toc(toc);
-                Some((sampling_rate as i64 * duration_ms as i64 / 1000) as usize)
-            }
-        }
-    }
 
     #[test]
     fn gen_toc_matches_celt_reference_values() {
