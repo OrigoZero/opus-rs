@@ -2606,6 +2606,21 @@ impl CeltEncoder {
     }
 }
 
+/// The log energy a band reads at when nothing has sounded in it.
+const SILENT_BAND_E: f32 = -28.0;
+
+/// The pitch comb filter a CELT frame is played through.
+#[derive(Clone, Copy)]
+struct PostFilter {
+    period: usize,
+    gain: f32,
+    tapset: i32,
+}
+
+impl PostFilter {
+    const OFF: Self = Self { period: COMBFILTER_MINPERIOD, gain: 0.0, tapset: 0 };
+}
+
 pub struct CeltDecoder {
     mode: &'static CeltMode,
     channels: usize,
@@ -2656,8 +2671,8 @@ impl CeltDecoder {
             prefilter_gain_old: 0.0,
             prefilter_tapset: 0,
             prefilter_tapset_old: 0,
-            old_band_e2: vec![0.0; nb_x_ch],
-            old_band_e3: vec![0.0; nb_x_ch],
+            old_band_e2: vec![SILENT_BAND_E; nb_x_ch],
+            old_band_e3: vec![SILENT_BAND_E; nb_x_ch],
             rng: 0,
 
             w_tf_res: vec![0; nb_ebands],
@@ -2674,6 +2689,25 @@ impl CeltDecoder {
             w_pcm_frame: vec![0.0; DECODE_BUFFER_SIZE],
             w_post: vec![0.0; DECODE_BUFFER_SIZE + COMBFILTER_MAXPERIOD],
         }
+    }
+
+    /// Forget every frame decoded so far: the next one is decoded as a
+    /// stream's first. An Opus stream starts its CELT layer this way at a
+    /// change of coding mode.
+    pub fn reset(&mut self) {
+        self.decode_mem.fill(0.0);
+        self.old_band_e.fill(0.0);
+        self.old_band_e2.fill(SILENT_BAND_E);
+        self.old_band_e3.fill(SILENT_BAND_E);
+        self.preemph_mem.fill(0.0);
+        self.prefilter_mem.fill(0.0);
+        self.prefilter_period = COMBFILTER_MINPERIOD;
+        self.prefilter_period_old = COMBFILTER_MINPERIOD;
+        self.prefilter_gain = 0.0;
+        self.prefilter_gain_old = 0.0;
+        self.prefilter_tapset = 0;
+        self.prefilter_tapset_old = 0;
+        self.rng = 0;
     }
 
     pub fn decode(&mut self, compressed: &[u8], frame_size: usize, pcm: &mut [f32]) -> usize {
@@ -2755,7 +2789,6 @@ impl CeltDecoder {
         let channels = self.channels;
         let nb_ebands = mode.nb_ebands;
         let end_band = end_band.min(nb_ebands).max(start_band);
-        let overlap = mode.overlap;
 
         let mut lm = 0;
         while (mode.short_mdct_size << lm) != frame_size {
@@ -2776,8 +2809,14 @@ impl CeltDecoder {
             silence = rc.decode_bit_logp(15);
         }
 
+        // A silent frame holds no bands of its own, and what the frame before
+        // it left in the overlap still sounds.
         if silence {
-            pcm[..frame_size * channels].fill(0.0);
+            self.old_band_e.fill(SILENT_BAND_E);
+            self.w_freq[..frame_size * channels].fill(0.0);
+            self.synthesise(frame_size, lm, false, PostFilter::OFF, pcm);
+            self.rest_uncoded_bands(start_band, end_band);
+            self.rng = rc.rng;
             return frame_size;
         }
 
@@ -2937,7 +2976,7 @@ impl CeltDecoder {
             channels,
         );
 
-        if frame_size > DECODE_BUFFER_SIZE + overlap {
+        if frame_size > DECODE_BUFFER_SIZE + mode.overlap {
             return 0;
         }
 
@@ -3029,7 +3068,47 @@ impl CeltDecoder {
             channels,
             (1 << lm) as usize,
         );
-        // Always trace freq and band_amp for comparison
+        let postfilter = if pf_on {
+            PostFilter { period: pitch_index, gain: gain1, tapset: prefilter_tapset as i32 }
+        } else {
+            PostFilter::OFF
+        };
+        self.synthesise(frame_size, lm, is_transient, postfilter, pcm);
+        self.rest_uncoded_bands(start_band, end_band);
+        self.rng = rc.rng;
+
+        frame_size
+    }
+
+    /// Put the bands no frame of this layout codes back to a stream's start,
+    /// so a later frame that codes them predicts from there.
+    fn rest_uncoded_bands(&mut self, start_band: usize, end_band: usize) {
+        let nb_ebands = self.mode.nb_ebands;
+        for c in 0..self.channels {
+            for band in (0..start_band).chain(end_band..nb_ebands) {
+                let i = c * nb_ebands + band;
+                self.old_band_e[i] = 0.0;
+                self.old_band_e2[i] = SILENT_BAND_E;
+                self.old_band_e3[i] = SILENT_BAND_E;
+            }
+        }
+    }
+
+    /// The signal of the frame whose spectrum `w_freq` holds, overlapped with
+    /// the frame before it, filtered and written to `pcm` channel by channel.
+    fn synthesise(
+        &mut self,
+        frame_size: usize,
+        lm: usize,
+        short_blocks: bool,
+        postfilter: PostFilter,
+        pcm: &mut [f32],
+    ) {
+        let mode = self.mode;
+        let channels = self.channels;
+        let overlap = mode.overlap;
+        let freq = &self.w_freq[..frame_size * channels];
+        let PostFilter { period: pitch_index, gain: gain1, tapset: prefilter_tapset } = postfilter;
 
         let (shift, b) = if short_blocks {
             (mode.max_lm, 1 << lm)
@@ -3094,7 +3173,7 @@ impl CeltDecoder {
                 &self.decode_mem[channel_mem_offset + out_syn_idx
                     ..channel_mem_offset + out_syn_idx + frame_size],
             );
-            if pf_on || self.prefilter_gain > 0.0 || self.prefilter_gain_old > 0.0 {
+            if gain1 > 0.0 || self.prefilter_gain > 0.0 || self.prefilter_gain_old > 0.0 {
                 // Set up w_post = [prefilter_mem | pcm_frame] for history access.
                 // We apply combfilter in-place on w_post[COMBFILTER_MAXPERIOD..] so that
                 // later samples can reference already-filtered earlier samples, matching C's
@@ -3132,7 +3211,7 @@ impl CeltDecoder {
                         self.prefilter_gain,
                         gain1,
                         self.prefilter_tapset,
-                        prefilter_tapset as i32,
+                        prefilter_tapset,
                         mode.window,
                         overlap,
                     );
@@ -3175,15 +3254,9 @@ impl CeltDecoder {
         self.prefilter_gain_old = self.prefilter_gain;
         self.prefilter_tapset_old = self.prefilter_tapset;
 
-        if pf_on {
-            self.prefilter_period = pitch_index;
-            self.prefilter_gain = gain1;
-            self.prefilter_tapset = prefilter_tapset as i32;
-        } else {
-            self.prefilter_period = COMBFILTER_MINPERIOD;
-            self.prefilter_gain = 0.0;
-            self.prefilter_tapset = 0;
-        }
+        self.prefilter_period = pitch_index;
+        self.prefilter_gain = gain1;
+        self.prefilter_tapset = prefilter_tapset;
 
         if lm > 0 {
             self.prefilter_period_old = self.prefilter_period;
@@ -3191,7 +3264,7 @@ impl CeltDecoder {
             self.prefilter_tapset_old = self.prefilter_tapset;
         }
 
-        if !is_transient {
+        if !short_blocks {
             self.old_band_e3.copy_from_slice(&self.old_band_e2);
             self.old_band_e2.copy_from_slice(&self.old_band_e);
         } else {
@@ -3200,10 +3273,6 @@ impl CeltDecoder {
                 self.old_band_e2[i] = self.old_band_e2[i].min(self.old_band_e[i]);
             }
         }
-
-        self.rng = rc.rng;
-
-        frame_size
     }
 }
 
