@@ -427,6 +427,21 @@ impl OpusEncoder {
         let toc = gen_toc(mode, frame_rate, self.bandwidth, self.channels);
         output[0] = toc;
 
+        // A layer that sat out the frames before this one codes from a
+        // stream's start, which is where the decoder's layer stands too.
+        if let Some(left) = self.prev_enc_mode.filter(|prev| *prev != mode) {
+            if mode != OpusMode::SilkOnly {
+                self.celt_enc = CeltEncoder::new(modes::default_mode(), self.channels);
+            }
+            if left == OpusMode::CeltOnly {
+                *self.silk_enc = SilkEncoderState::default();
+                if silk_init_encoder(&mut self.silk_enc, 0) != 0 {
+                    return Err("SILK encoder initialization failed");
+                }
+                self.silk_initialized = false;
+            }
+        }
+
         let target_bits =
             (self.bitrate_bps as i64 * frame_size as i64 / self.sampling_rate as i64) as i32;
         let cbr_bytes = ((target_bits + 4) / 8) as usize;
@@ -652,10 +667,11 @@ impl OpusEncoder {
         }
 
         if mode == OpusMode::Hybrid {
-            self.rc.encode_bit_logp(false, 12); // redundancy = 0
-        }
-
-        if mode == OpusMode::Hybrid {
+            // A hybrid frame says whether it carries a redundant CELT frame
+            // while it has room to carry one, and this encoder writes none.
+            if self.rc.tell() + 37 <= ((n_bytes - 1) * 8) as i32 {
+                self.rc.encode_bit_logp(false, 12);
+            }
             let nb_compr_bytes = (n_bytes - 1) as u32;
             self.rc.shrink(nb_compr_bytes);
         }
@@ -762,6 +778,7 @@ impl OpusEncoder {
                 output[0] = toc;
                 let copy_len = silk_len.min(target_total - 1);
                 output[1..1 + copy_len].copy_from_slice(&self.rc.buf[..copy_len]);
+                self.prev_enc_mode = Some(mode);
                 return Ok((copy_len + 1).min(output.len()));
             }
 
@@ -831,11 +848,29 @@ pub struct OpusDecoder {
 
     pub hybrid_skip_celt: bool,
 
+    /// Whether the last frame ended on the redundant CELT frame that leads
+    /// into the CELT-only frame after it.
+    prev_redundancy: bool,
+
+    /// The SILK layer's last sample. SILK is heard one sample late, which is
+    /// where the encoder's CELT layer expects it.
+    silk_held: i16,
+
     w_pcm_i16: Vec<i16>,
-    w_silk_out: Vec<f32>,
     w_pcm_resampled: Vec<i16>,
     w_celt_planar: Vec<f32>,
     w_celt_out: Vec<f32>,
+    w_bridge: Vec<f32>,
+}
+
+/// The 5 ms CELT frame a SILK or hybrid frame carries beside its own, over
+/// which one coding mode is crossfaded into the other (RFC 6716 4.5.1).
+struct Redundancy<'a> {
+    /// The stream is leaving CELT-only: the frame sounds at the start of the
+    /// one that carries it. Otherwise it is entering CELT-only, and it sounds
+    /// at the end.
+    leads_in: bool,
+    data: &'a [u8],
 }
 
 /// Samples per channel the decoder's per-frame scratch holds — 120 ms at
@@ -849,6 +884,22 @@ const MAX_FRAME_SAMPLES: usize = 5760;
 /// and the result is resampled up to the decoder's rate afterwards, so its
 /// scratch is cut to this rather than to `MAX_FRAME_SAMPLES`.
 const MAX_SILK_INTERNAL_SAMPLES: usize = 960;
+
+/// The rate the CELT layer's frames are laid out at.
+const CELT_RATE: i32 = 48000;
+
+/// Samples per channel of a redundant CELT frame: 5 ms at `CELT_RATE`.
+const BRIDGE_SAMPLES: usize = 240;
+
+/// Samples per channel two coding modes are crossfaded over, which is the
+/// overlap of the CELT layer's own frames: 2.5 ms at `CELT_RATE`.
+const FADE_SAMPLES: usize = 120;
+
+/// The CELT band a hybrid frame's CELT layer starts at, above SILK's 8 kHz.
+const HYBRID_START_BAND: usize = 17;
+
+/// The CELT frame that codes nothing.
+const SILENT_CELT_FRAME: [u8; 2] = [0xFF, 0xFF];
 
 impl OpusDecoder {
     pub fn new(sampling_rate: i32, channels: usize) -> Result<Self, &'static str> {
@@ -872,9 +923,7 @@ impl OpusDecoder {
 
         let celt_dec = CeltDecoder::new(mode, channels);
 
-        let mut silk_dec = silk::dec_api::SilkDecoder::new();
-        silk_dec.init(sampling_rate.min(16000), channels as i32);
-        silk_dec.channel_state[0].fs_api_hz = sampling_rate;
+        let silk_dec = fresh_silk_decoder(sampling_rate, channels);
 
         Ok(Self {
             celt_dec,
@@ -888,13 +937,15 @@ impl OpusDecoder {
             silk_resampler: silk::resampler::SilkResampler::default(),
             prev_internal_rate: 0,
             hybrid_skip_celt: false,
+            prev_redundancy: false,
+            silk_held: 0,
 
             w_pcm_i16: vec![0i16; MAX_SILK_INTERNAL_SAMPLES * channels],
 
-            w_silk_out: vec![0.0f32; MAX_FRAME_SAMPLES * channels],
             w_pcm_resampled: vec![0i16; MAX_FRAME_SAMPLES * channels],
             w_celt_planar: vec![0.0f32; MAX_FRAME_SAMPLES * channels],
             w_celt_out: vec![0.0f32; MAX_FRAME_SAMPLES * channels],
+            w_bridge: vec![0.0f32; BRIDGE_SAMPLES * channels],
         })
     }
 
@@ -959,294 +1010,227 @@ impl OpusDecoder {
         self.stream_channels = packet_channels;
 
         let sub_output_len = sub_frame_size * self.channels;
+        for (payload, out) in frame_payloads.iter().zip(output.chunks_mut(sub_output_len)) {
+            self.decode_frame(payload, mode, frame_duration_ms, sub_frame_size, out)?;
+        }
+        Ok(total_frame_size)
+    }
 
-        match mode {
-            OpusMode::SilkOnly => {
-                let internal_sample_rate = match bandwidth {
-                    Bandwidth::Narrowband => 8000,
-                    Bandwidth::Mediumband => 12000,
-                    Bandwidth::Wideband => 16000,
-                    _ => 16000,
-                };
-                let internal_frame_size =
-                    (frame_duration_ms * internal_sample_rate / 1000) as usize;
+    /// Decode one frame of `n` samples per channel into `out`, interleaved,
+    /// joined to the frame before it where the two are of different modes.
+    fn decode_frame(
+        &mut self,
+        payload: &[u8],
+        mode: OpusMode,
+        frame_duration_ms: i32,
+        n: usize,
+        out: &mut [f32],
+    ) -> Result<(), &'static str> {
+        let len = n * self.channels;
+        let out = &mut out[..len];
+        let left = self.prev_mode.filter(|prev| *prev != mode);
+        let end_band = self.celt_end_band();
+        let mut rc = RangeCoder::new_decoder(payload);
+        let mut coded = payload.len();
+        let mut redundancy = None;
 
-                if self.sampling_rate != internal_sample_rate
-                    && internal_sample_rate != self.prev_internal_rate
-                {
-                    self.silk_resampler
-                        .init(internal_sample_rate, self.sampling_rate);
-                    self.prev_internal_rate = internal_sample_rate;
-                }
-
-                for (fi, payload) in frame_payloads.iter().enumerate() {
-                    let mut rc = RangeCoder::new_decoder(payload);
-                    let pcm_i16_len = internal_frame_size * self.channels;
-                    if pcm_i16_len > self.w_pcm_i16.len() {
-                        return Err("SILK frame is longer than the decoder's internal scratch");
-                    }
-
-                    let ret = {
-                        let (silk_dec, pcm_i16) = (&mut self.silk_dec, &mut self.w_pcm_i16);
-                        silk_dec.decode(
-                            &mut rc,
-                            &mut pcm_i16[..pcm_i16_len],
-                            silk::decode_frame::FLAG_DECODE_NORMAL,
-                            true,
-                            frame_duration_ms,
-                            internal_sample_rate,
-                        )
-                    };
-
-                    if ret < 0 {
-                        return Err("SILK decoding failed");
-                    }
-
-                    let decoded_samples = ret as usize;
-                    if decoded_samples > pcm_i16_len {
-                        return Err("SILK reported more samples than the frame it was given");
-                    }
-                    let out_start = fi * sub_output_len;
-
-                    // SILK only decodes channel 0 (mono). For multi-channel output,
-                    // replicate the mono samples to every channel.
-                    if self.sampling_rate == internal_sample_rate {
-                        let frames = decoded_samples.min(sub_frame_size);
-                        for i in 0..frames {
-                            let v = self.w_pcm_i16[i] as f32 / 32768.0;
-                            for ch in 0..self.channels {
-                                let idx = out_start + i * self.channels + ch;
-                                if idx < output.len() {
-                                    output[idx] = v;
-                                }
-                            }
-                        }
-                    } else {
-                        let ratio = self.sampling_rate as f64 / internal_sample_rate as f64;
-                        let out_len =
-                            ((decoded_samples as f64 * ratio) as usize).min(sub_frame_size);
-                        {
-                            let (silk_res, pcm_i16, pcm_out) = (
-                                &mut self.silk_resampler,
-                                &self.w_pcm_i16,
-                                &mut self.w_pcm_resampled,
-                            );
-                            silk_res.process(
-                                &mut pcm_out[..out_len],
-                                &pcm_i16[..decoded_samples],
-                                decoded_samples as i32,
-                            );
-                        }
-                        let frames = out_len.min(sub_frame_size);
-                        for i in 0..frames {
-                            let v = self.w_pcm_resampled[i] as f32 / 32768.0;
-                            for ch in 0..self.channels {
-                                let idx = out_start + i * self.channels + ch;
-                                if idx < output.len() {
-                                    output[idx] = v;
-                                }
-                            }
-                        }
-                    }
-                }
-                self.prev_mode = Some(OpusMode::SilkOnly);
-                Ok(total_frame_size)
+        if mode == OpusMode::CeltOnly {
+            out.fill(0.0);
+            if left.is_some() && !self.prev_redundancy {
+                self.add_silk_tail(out);
             }
-
-            OpusMode::CeltOnly => {
-                let celt_end_band = self.celt_end_band_from_toc(toc);
-
-                for (fi, payload) in frame_payloads.iter().enumerate() {
-                    let mut rc = RangeCoder::new_decoder(payload);
-                    let total_bits = (payload.len() * 8) as i32;
-                    let needed = sub_frame_size * self.channels;
-                    let out_start = fi * needed;
-                    let out_end = out_start + needed;
-
-                    if self.channels == 1 {
-                        self.celt_dec.decode_from_range_coder_with_band_range(
-                            &mut rc,
-                            total_bits,
-                            sub_frame_size,
-                            &mut output[out_start..out_end],
-                            0,
-                            celt_end_band,
-                        );
-                        for sample in &mut output[out_start..out_end] {
-                            *sample = sample.clamp(-1.0, 1.0);
-                        }
-                    } else {
-                        self.celt_dec.decode_from_range_coder_with_band_range(
-                            &mut rc,
-                            total_bits,
-                            sub_frame_size,
-                            &mut self.w_celt_planar[..needed],
-                            0,
-                            celt_end_band,
-                        );
-                        for i in 0..sub_frame_size {
-                            for ch in 0..self.channels {
-                                let idx = out_start + i * self.channels + ch;
-                                output[idx] =
-                                    self.w_celt_planar[ch * sub_frame_size + i].clamp(-1.0, 1.0);
-                            }
-                        }
-                    }
-                }
-                self.prev_mode = Some(OpusMode::CeltOnly);
-                Ok(total_frame_size)
+        } else {
+            if left == Some(OpusMode::CeltOnly) {
+                self.silk_dec = fresh_silk_decoder(self.sampling_rate, self.channels);
+                self.prev_internal_rate = 0;
+                self.silk_held = 0;
             }
+            self.decode_silk(&mut rc, mode, frame_duration_ms, out)?;
+            (coded, redundancy) = read_redundancy(&mut rc, payload, mode);
+        }
 
-            OpusMode::Hybrid => {
-                let internal_sample_rate = 16000;
-                let internal_frame_size =
-                    (frame_duration_ms * internal_sample_rate / 1000) as usize;
-                let celt_end_band = self.celt_end_band_from_toc(toc);
+        // The redundant frame that leads out of CELT-only goes on from the
+        // CELT-only frame before it.
+        if let Some(r) = redundancy.as_ref().filter(|r| r.leads_in) {
+            self.decode_bridge(r.data, end_band);
+        }
 
-                if self.sampling_rate != internal_sample_rate
-                    && internal_sample_rate != self.prev_internal_rate
-                {
-                    self.silk_resampler
-                        .init(internal_sample_rate, self.sampling_rate);
-                    self.prev_internal_rate = internal_sample_rate;
+        let mut tail = [0.0f32; FADE_SAMPLES * 2];
+        let tail_sounds = match (left, &redundancy) {
+            (Some(OpusMode::SilkOnly) | None, _) => false,
+            (Some(OpusMode::Hybrid), r) if mode == OpusMode::SilkOnly => {
+                !(self.prev_redundancy && r.as_ref().is_some_and(|r| r.leads_in))
+            }
+            (Some(_), r) => r.is_none() && !self.prev_redundancy,
+        };
+        if tail_sounds && self.sampling_rate == CELT_RATE {
+            let tail = &mut tail[..FADE_SAMPLES * self.channels];
+            let mut silent = RangeCoder::new_decoder(&SILENT_CELT_FRAME);
+            self.decode_celt(&mut silent, SILENT_CELT_FRAME.len(), FADE_SAMPLES, 0, end_band);
+            tail.copy_from_slice(&self.w_celt_out[..FADE_SAMPLES * self.channels]);
+        }
+
+        if mode != OpusMode::SilkOnly {
+            if left.is_some() && !self.prev_redundancy {
+                self.celt_dec.reset();
+            }
+            let start_band = if mode == OpusMode::Hybrid { HYBRID_START_BAND } else { 0 };
+            self.decode_celt(&mut rc, coded, n, start_band, end_band);
+            for (o, c) in out.iter_mut().zip(&self.w_celt_out[..len]) {
+                *o += c;
+            }
+        }
+        if tail_sounds {
+            for (o, t) in out.iter_mut().zip(&tail[..FADE_SAMPLES * self.channels]) {
+                *o += t;
+            }
+        }
+
+        if self.sampling_rate == CELT_RATE && let Some(r) = &redundancy {
+            let fade = FADE_SAMPLES * self.channels;
+            if r.leads_in {
+                if left.is_some() || self.prev_redundancy {
+                    out[..fade].copy_from_slice(&self.w_bridge[..fade]);
+                    crossfade(&mut out[fade..2 * fade], self.channels, |i| self.w_bridge[fade + i], true);
                 }
+            } else {
+                self.celt_dec.reset();
+                self.decode_bridge(r.data, end_band);
+                crossfade(&mut out[len - fade..], self.channels, |i| self.w_bridge[fade + i], false);
+            }
+        }
 
-                for (fi, payload) in frame_payloads.iter().enumerate() {
-                    let mut rc = RangeCoder::new_decoder(payload);
-                    let pcm_silk_i16_len = internal_frame_size * self.channels;
-                    if pcm_silk_i16_len > self.w_pcm_i16.len() {
-                        return Err("SILK frame is longer than the decoder's internal scratch");
-                    }
+        self.prev_mode = Some(mode);
+        self.prev_redundancy = redundancy.is_some_and(|r| !r.leads_in);
+        Ok(())
+    }
 
-                    let ret = {
-                        let (silk_dec, pcm_i16) = (&mut self.silk_dec, &mut self.w_pcm_i16);
-                        silk_dec.decode(
-                            &mut rc,
-                            &mut pcm_i16[..pcm_silk_i16_len],
-                            silk::decode_frame::FLAG_DECODE_NORMAL,
-                            true,
-                            frame_duration_ms,
-                            internal_sample_rate,
-                        )
-                    };
+    /// Decode the SILK layer of a frame into `out`, interleaved: every 10 or
+    /// 20 ms SILK frame it holds, at the rate `out` is heard at. SILK decodes
+    /// the first channel, which every channel of `out` is given.
+    fn decode_silk(
+        &mut self,
+        rc: &mut RangeCoder,
+        mode: OpusMode,
+        frame_duration_ms: i32,
+        out: &mut [f32],
+    ) -> Result<(), &'static str> {
+        let internal_rate = match (mode, self.bandwidth) {
+            (OpusMode::SilkOnly, Bandwidth::Narrowband) => 8000,
+            (OpusMode::SilkOnly, Bandwidth::Mediumband) => 12000,
+            _ => 16000,
+        };
+        if internal_rate != self.prev_internal_rate {
+            if self.sampling_rate != internal_rate {
+                self.silk_resampler.init(internal_rate, self.sampling_rate);
+            }
+            self.prev_internal_rate = internal_rate;
+        }
+        out.fill(0.0);
+        let mut at = 0;
+        for i in 0..(frame_duration_ms / 20).max(1) {
+            let samples = self.silk_dec.decode(
+                rc,
+                &mut self.w_pcm_i16[..MAX_SILK_INTERNAL_SAMPLES],
+                silk::decode_frame::FLAG_DECODE_NORMAL,
+                i == 0,
+                frame_duration_ms,
+                internal_rate,
+            );
+            if samples < 0 {
+                return Err("SILK decoding failed");
+            }
+            let samples = samples as usize;
+            if samples > MAX_SILK_INTERNAL_SAMPLES {
+                return Err("SILK reported more samples than the frame it was given");
+            }
+            at += self.hear_silk(samples, &mut out[at..]) * self.channels;
+        }
+        Ok(())
+    }
 
-                    if ret < 0 {
-                        return Err("SILK decoding failed");
-                    }
+    /// Bring the first `samples` of `w_pcm_i16` from SILK's rate to the
+    /// decoder's and add them to `out` on every channel. Answers the samples
+    /// per channel written.
+    fn hear_silk(&mut self, samples: usize, out: &mut [f32]) -> usize {
+        if samples > 0 {
+            self.w_pcm_i16[..samples].rotate_right(1);
+            std::mem::swap(&mut self.w_pcm_i16[0], &mut self.silk_held);
+        }
+        let room = out.len() / self.channels;
+        let heard = if self.sampling_rate == self.prev_internal_rate {
+            &self.w_pcm_i16[..samples.min(room)]
+        } else {
+            let n = (samples * self.sampling_rate as usize / self.prev_internal_rate as usize).min(room);
+            self.silk_resampler.process(
+                &mut self.w_pcm_resampled[..n],
+                &self.w_pcm_i16[..samples],
+                samples as i32,
+            );
+            &self.w_pcm_resampled[..n]
+        };
+        for (frame, v) in out.chunks_exact_mut(self.channels).zip(heard) {
+            for o in frame {
+                *o += *v as f32 / 32768.0;
+            }
+        }
+        heard.len()
+    }
 
-                    let silk_out_len = sub_frame_size * self.channels;
-                    self.w_silk_out[..silk_out_len].fill(0.0);
-                    if ret > 0 {
-                        let decoded_samples = ret as usize;
-                        if decoded_samples > pcm_silk_i16_len {
-                            return Err("SILK reported more samples than the frame it was given");
-                        }
-                        // SILK only decodes channel 0 (mono). For multi-channel output,
-                        // replicate the mono samples to every channel in w_silk_out.
-                        if self.sampling_rate == internal_sample_rate {
-                            let frames = decoded_samples.min(sub_frame_size);
-                            for i in 0..frames {
-                                let v = self.w_pcm_i16[i] as f32 / 32768.0;
-                                for ch in 0..self.channels {
-                                    let idx = i * self.channels + ch;
-                                    if idx < silk_out_len {
-                                        self.w_silk_out[idx] = v;
-                                    }
-                                }
-                            }
-                        } else {
-                            let ratio = self.sampling_rate as f64 / internal_sample_rate as f64;
-                            let out_len =
-                                ((decoded_samples as f64 * ratio) as usize).min(sub_frame_size);
-                            {
-                                let (silk_res, pcm_i16, pcm_resampled) = (
-                                    &mut self.silk_resampler,
-                                    &self.w_pcm_i16,
-                                    &mut self.w_pcm_resampled,
-                                );
-                                silk_res.process(
-                                    &mut pcm_resampled[..out_len],
-                                    &pcm_i16[..decoded_samples],
-                                    decoded_samples as i32,
-                                );
-                            }
-                            let frames = out_len.min(sub_frame_size);
-                            for i in 0..frames {
-                                let v = self.w_pcm_resampled[i] as f32 / 32768.0;
-                                for ch in 0..self.channels {
-                                    let idx = i * self.channels + ch;
-                                    if idx < silk_out_len {
-                                        self.w_silk_out[idx] = v;
-                                    }
-                                }
-                            }
-                        }
-                    }
+    /// Add what the SILK layer's resampler still holds of the frames before
+    /// this one, the last of the signal once SILK stops coding it.
+    fn add_silk_tail(&mut self, out: &mut [f32]) {
+        if self.prev_internal_rate == 0 || self.prev_internal_rate == self.sampling_rate {
+            return;
+        }
+        let samples = (self.prev_internal_rate / 200) as usize;
+        self.w_pcm_i16[..samples].fill(0);
+        let room = out.len().min(BRIDGE_SAMPLES * self.channels);
+        self.hear_silk(samples, &mut out[..room]);
+    }
 
-                    let total_bits = (payload.len() * 8) as i32;
-                    let redundancy = rc.decode_bit_logp(12);
-                    let skip_celt = if redundancy {
-                        let _ = rc.decode_bit_logp(1);
-                        true
-                    } else {
-                        false
-                    };
-
-                    if skip_celt {
-                        self.w_celt_out[..silk_out_len].fill(0.0);
-                    } else {
-                        let (celt_dec, celt_planar) = (&mut self.celt_dec, &mut self.w_celt_planar);
-                        celt_dec.decode_from_range_coder_with_band_range(
-                            &mut rc,
-                            total_bits,
-                            sub_frame_size,
-                            &mut celt_planar[..silk_out_len],
-                            17,
-                            celt_end_band,
-                        );
-
-                        if self.channels == 1 {
-                            self.w_celt_out[..silk_out_len]
-                                .copy_from_slice(&self.w_celt_planar[..silk_out_len]);
-                        } else {
-                            for i in 0..sub_frame_size {
-                                for ch in 0..self.channels {
-                                    self.w_celt_out[i * self.channels + ch] =
-                                        self.w_celt_planar[ch * sub_frame_size + i];
-                                }
-                            }
-                        }
-                    }
-
-                    let out_start = fi * silk_out_len;
-                    for j in 0..silk_out_len {
-                        output[out_start + j] =
-                            (self.w_silk_out[j] + self.w_celt_out[j]).clamp(-1.0, 1.0);
-                    }
+    /// Decode a CELT frame of `n` samples per channel, coded in `bytes` bytes,
+    /// into `w_celt_out`, interleaved.
+    fn decode_celt(&mut self, rc: &mut RangeCoder, bytes: usize, n: usize, start_band: usize, end_band: usize) {
+        let len = n * self.channels;
+        let planar = if self.channels == 1 { &mut self.w_celt_out } else { &mut self.w_celt_planar };
+        self.celt_dec.decode_from_range_coder_with_band_range(
+            rc,
+            (bytes * 8) as i32,
+            n,
+            &mut planar[..len],
+            start_band,
+            end_band,
+        );
+        if self.channels > 1 {
+            for (i, frame) in self.w_celt_out[..len].chunks_exact_mut(self.channels).enumerate() {
+                for (ch, o) in frame.iter_mut().enumerate() {
+                    *o = self.w_celt_planar[ch * n + i];
                 }
-                self.prev_mode = Some(OpusMode::Hybrid);
-                Ok(total_frame_size)
             }
         }
     }
-}
 
-impl OpusDecoder {
-    #[inline(always)]
-    fn celt_end_band_from_toc(&self, toc: u8) -> usize {
-        let mode = modes::default_mode();
-        let top = mode.eff_ebands;
-        if mode_from_toc(toc) == OpusMode::CeltOnly && toc >= 0x80 {
-            const FROM_OPUS_TABLE: [u8; 16] = [
-                0x80, 0x88, 0x90, 0x98, 0x40, 0x48, 0x50, 0x58, 0x20, 0x28, 0x30, 0x38, 0x00, 0x08,
-                0x10, 0x18,
-            ];
-            let idx = ((toc >> 3) - 16) as usize;
-            let data0 = FROM_OPUS_TABLE[idx] | (toc & 0x7);
-            let trim = (data0 >> 5) as usize;
-            return top.saturating_sub(2 * trim).max(1);
+    /// Decode a redundant CELT frame into `w_bridge`. A decoder at a rate the
+    /// CELT layer has no layout for has no CELT frame to join.
+    fn decode_bridge(&mut self, data: &[u8], end_band: usize) {
+        if self.sampling_rate != CELT_RATE {
+            return;
         }
-        top
+        let mut rc = RangeCoder::new_decoder(data);
+        self.decode_celt(&mut rc, data.len(), BRIDGE_SAMPLES, 0, end_band);
+        let len = BRIDGE_SAMPLES * self.channels;
+        self.w_bridge[..len].copy_from_slice(&self.w_celt_out[..len]);
+    }
+
+    /// The CELT band the packet's bandwidth ends at.
+    fn celt_end_band(&self) -> usize {
+        match self.bandwidth {
+            Bandwidth::Narrowband => 13,
+            Bandwidth::Mediumband | Bandwidth::Wideband => 17,
+            Bandwidth::Superwideband => 19,
+            Bandwidth::Fullband | Bandwidth::Auto => 21,
+        }
     }
 }
 
@@ -1322,6 +1306,57 @@ fn split_frames(input: &[u8]) -> Result<Vec<&[u8]>, &'static str> {
                 frames.extend(data.chunks_exact(data.len() / count));
             }
             Ok(frames)
+        }
+    }
+}
+
+/// A SILK decoder as a stream's first frame finds it.
+fn fresh_silk_decoder(sampling_rate: i32, channels: usize) -> silk::dec_api::SilkDecoder {
+    let mut silk_dec = silk::dec_api::SilkDecoder::new();
+    silk_dec.init(sampling_rate.min(16000), channels as i32);
+    silk_dec.channel_state[0].fs_api_hz = sampling_rate;
+    silk_dec
+}
+
+/// Read whether a SILK or hybrid frame carries a redundant CELT frame, which
+/// stands at the end of its payload, and leave `rc` reading the rest. Answers
+/// the bytes the frame itself is coded in with it.
+fn read_redundancy<'a>(
+    rc: &mut RangeCoder,
+    payload: &'a [u8],
+    mode: OpusMode,
+) -> (usize, Option<Redundancy<'a>>) {
+    let len = payload.len();
+    let hybrid = mode == OpusMode::Hybrid;
+    if rc.tell() + 17 + if hybrid { 20 } else { 0 } > (len * 8) as i32 {
+        return (len, None);
+    }
+    if hybrid && !rc.decode_bit_logp(12) {
+        return (len, None);
+    }
+    let leads_in = rc.decode_bit_logp(1);
+    let bytes = if hybrid {
+        rc.dec_uint(256) as usize + 2
+    } else {
+        len - ((rc.tell() + 7) >> 3) as usize
+    };
+    // A frame that says it carries more than it has room for carries nothing.
+    let Some(coded) = len.checked_sub(bytes).filter(|coded| (coded * 8) as i32 >= rc.tell()) else {
+        return (0, None);
+    };
+    rc.storage -= bytes as u32;
+    (coded, Some(Redundancy { leads_in, data: &payload[coded..] }))
+}
+
+/// Fade `pcm`, interleaved, over `FADE_SAMPLES`: from `other` into itself with
+/// `entering`, from itself into `other` without. The two weights sum to one.
+fn crossfade(pcm: &mut [f32], channels: usize, other: impl Fn(usize) -> f32, entering: bool) {
+    let window = modes::default_mode().window;
+    for (i, frame) in pcm.chunks_exact_mut(channels).enumerate() {
+        let rise = window[i] * window[i];
+        let own = if entering { rise } else { 1.0 - rise };
+        for (ch, v) in frame.iter_mut().enumerate() {
+            *v = own * *v + (1.0 - own) * other(i * channels + ch);
         }
     }
 }
@@ -1406,7 +1441,7 @@ fn bandwidth_from_toc(toc: u8) -> Bandwidth {
         OpusMode::CeltOnly => {
             let bw_bits = (toc >> 5) & 0x03;
             match bw_bits {
-                0 => Bandwidth::Mediumband,
+                0 => Bandwidth::Narrowband,
                 1 => Bandwidth::Wideband,
                 2 => Bandwidth::Superwideband,
                 3 => Bandwidth::Fullband,
