@@ -1048,7 +1048,7 @@ pub fn pvq_search_fast_select(x: &[f32], y: &mut [i32], k: i32, n: usize) -> f32
                 } else if a.0 < b.0 {
                     std::cmp::Ordering::Greater
                 } else {
-                    std::cmp::Ordering::Equal
+                    a.1.cmp(&b.1)
                 }
             });
 
