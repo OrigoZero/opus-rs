@@ -225,25 +225,18 @@ unsafe fn haar1_avx(x: &mut [f32], n0: usize) {
     while j + 8 <= n {
         let ptr = x.as_mut_ptr().add(2 * j);
         let a = _mm256_loadu_ps(ptr);
-        let b = _mm256_loadu_ps(ptr.add(4));
+        let b = _mm256_loadu_ps(ptr.add(8));
 
-        let t0 = _mm256_unpacklo_ps(a, b);
-        let t1 = _mm256_unpackhi_ps(a, b);
-
-        let even = _mm256_unpacklo_ps(t0, t1);
-        let odd = _mm256_unpackhi_ps(t0, t1);
+        // The pairs of `a` stay in the low half of each lane and those of `b`
+        // in the high half, so the unpacks lay each back where it was read.
+        let even = _mm256_shuffle_ps(a, b, 0x88);
+        let odd = _mm256_shuffle_ps(a, b, 0xDD);
 
         let sum = _mm256_mul_ps(_mm256_add_ps(even, odd), scale);
         let diff = _mm256_mul_ps(_mm256_sub_ps(even, odd), scale);
 
-        let r0 = _mm256_unpacklo_ps(sum, diff);
-        let r1 = _mm256_unpackhi_ps(sum, diff);
-
-        let out0 = _mm256_permute2f128_ps(r0, r1, 0x20);
-        let out1 = _mm256_permute2f128_ps(r0, r1, 0x31);
-
-        _mm256_storeu_ps(ptr, out0);
-        _mm256_storeu_ps(ptr.add(8), out1);
+        _mm256_storeu_ps(ptr, _mm256_unpacklo_ps(sum, diff));
+        _mm256_storeu_ps(ptr.add(8), _mm256_unpackhi_ps(sum, diff));
         j += 8;
     }
 
@@ -3003,6 +2996,23 @@ pub fn anti_collapse(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The vector step makes of every length what the scalar one makes of it.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_avx_haar_step_is_the_scalar_one() {
+        if !is_x86_feature_detected!("avx") {
+            return;
+        }
+        for n0 in [16, 22, 24, 32, 48, 88, 176] {
+            let signal: Vec<f32> = (0..n0).map(|i| ((i * i * 7 + 3 * i) % 31) as f32 - 15.0).collect();
+            let (mut vector, mut scalar) = (signal.clone(), signal);
+            unsafe { haar1_avx(&mut vector, n0) };
+            haar1_scalar(&mut scalar, n0, 1);
+            let apart = vector.iter().zip(&scalar).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            assert!(apart < 1e-5, "{n0} samples: {apart}");
+        }
+    }
 
     #[test]
     fn test_bitexact_primitives_reference_values() {
