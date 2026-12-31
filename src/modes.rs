@@ -12,6 +12,25 @@ pub const BAND_ALLOCATION: [u8; 11 * 21] = [
     152, 145, 138, 132, 123, 117, 111, 105, 98, 92, 86, 80, 74, 67, 61, 55, 49, 43, 36, 20, 1, 162,
     155, 148, 142, 133, 127, 121, 115, 108, 102, 96, 90, 84, 77, 71, 65, 59, 53, 46, 30, 1, 172,
     165, 158, 152, 143, 137, 131, 125, 118, 112, 106, 100, 94, 87, 81, 75, 69, 63, 56, 45, 20, 200,
+    200, 200, 200, 200, 200, 200, 200, 198, 193, 188, 183, 178, 173, 168, 163, 158, 153, 148,
+    129, 104,
+];
+
+/// The band-allocation table `opus-rs` published through 0.1.23, whose last row
+/// holds seven leading `200`s and a repeated trailing `104`, so every value in
+/// it sits one column off the row RFC 6716 gives. A bitstream written by that
+/// coder is read back with this table, which is the allocation its range coder
+/// was driven from.
+pub const BAND_ALLOCATION_LEGACY: [u8; 11 * 21] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 90, 80, 75, 69, 63, 56, 49, 40,
+    34, 29, 20, 18, 10, 0, 0, 0, 0, 0, 0, 0, 0, 110, 100, 90, 84, 78, 71, 65, 58, 51, 45, 39, 32,
+    26, 20, 12, 0, 0, 0, 0, 0, 0, 118, 110, 103, 93, 86, 80, 75, 70, 65, 59, 53, 47, 40, 31, 23,
+    15, 4, 0, 0, 0, 0, 126, 119, 112, 104, 95, 89, 83, 78, 72, 66, 60, 54, 47, 39, 32, 25, 17, 12,
+    1, 0, 0, 134, 127, 120, 114, 103, 97, 91, 85, 78, 72, 66, 60, 54, 47, 41, 35, 29, 23, 16, 10,
+    1, 144, 137, 130, 124, 113, 107, 101, 95, 88, 82, 76, 70, 64, 57, 51, 45, 39, 33, 26, 15, 1,
+    152, 145, 138, 132, 123, 117, 111, 105, 98, 92, 86, 80, 74, 67, 61, 55, 49, 43, 36, 20, 1, 162,
+    155, 148, 142, 133, 127, 121, 115, 108, 102, 96, 90, 84, 77, 71, 65, 59, 53, 46, 30, 1, 172,
+    165, 158, 152, 143, 137, 131, 125, 118, 112, 106, 100, 94, 87, 81, 75, 69, 63, 56, 45, 20, 200,
     200, 200, 200, 200, 200, 200, 198, 193, 188, 183, 178, 173, 168, 163, 158, 153, 148, 129, 104,
     104,
 ];
@@ -91,6 +110,12 @@ pub const EBAND_5MS: [i16; 22] = [
 ];
 
 impl CeltMode {
+    /// The 48 kHz mode reading the given band-allocation table. A coder built on
+    /// it reads and writes the bitstream that table's allocation produces.
+    pub fn new_48000_960_120_with_alloc_vectors(alloc_vectors: &'static [u8]) -> Self {
+        Self { alloc_vectors, ..Self::new_48000_960_120() }
+    }
+
     pub fn new_48000_960_120() -> Self {
         let short_mdct_size = 120;
         let nb_short_mdcts = 8;
@@ -133,7 +158,16 @@ pub fn default_mode() -> &'static CeltMode {
     &MODE_48000_960_120
 }
 
+/// The mode built on `BAND_ALLOCATION_LEGACY`: the coder that reads a bitstream
+/// `opus-rs` 0.1.23 wrote.
+pub fn legacy_band_allocation_mode() -> &'static CeltMode {
+    &MODE_48000_960_120_LEGACY
+}
+
 static MODE_48000_960_120: LazyLock<CeltMode> = LazyLock::new(CeltMode::new_48000_960_120);
+
+static MODE_48000_960_120_LEGACY: LazyLock<CeltMode> =
+    LazyLock::new(|| CeltMode::new_48000_960_120_with_alloc_vectors(&BAND_ALLOCATION_LEGACY));
 
 const LOG_N_400: [i16; 21] = [
     0, 0, 0, 0, 0, 0, 0, 0, 8, 8, 8, 8, 16, 16, 16, 21, 21, 24, 29, 34, 36,

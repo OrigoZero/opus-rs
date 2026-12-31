@@ -759,6 +759,17 @@ pub struct OpusDecoder {
 
 impl OpusDecoder {
     pub fn new(sampling_rate: i32, channels: usize) -> Result<Self, &'static str> {
+        Self::with_celt_mode(sampling_rate, channels, modes::default_mode())
+    }
+
+    /// A decoder whose CELT layer runs on `mode`, which is how a bitstream
+    /// allocated from a table other than the current `BAND_ALLOCATION` — one
+    /// written by an earlier coder — is read back as the signal it carries.
+    pub fn with_celt_mode(
+        sampling_rate: i32,
+        channels: usize,
+        mode: &'static modes::CeltMode,
+    ) -> Result<Self, &'static str> {
         if ![8000, 12000, 16000, 24000, 48000].contains(&sampling_rate) {
             return Err("Invalid sampling rate");
         }
@@ -766,7 +777,6 @@ impl OpusDecoder {
             return Err("Invalid number of channels");
         }
 
-        let mode = modes::default_mode();
         let celt_dec = CeltDecoder::new(mode, channels);
 
         let mut silk_dec = silk::dec_api::SilkDecoder::new();

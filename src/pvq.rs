@@ -99,12 +99,27 @@ const CELT_PVQ_U_ROW: [u32; 15] = [
     0, 176, 351, 525, 698, 870, 1041, 1131, 1178, 1207, 1226, 1240, 1248, 1254, 1257,
 ];
 
+const CELT_PVQ_U_CMAX: [usize; 15] = [
+    176, 176, 176, 176, 176, 176, 96, 54, 37, 28, 24, 19, 18, 16, 14,
+];
+
+/// `a + b + c`, clamped to `u32::MAX` so a `(n, k)` outside the coder's own
+/// domain yields a saturated codebook size rather than a wrapped one.
+#[inline(always)]
+fn saturating_add3(a: u32, b: u32, c: u32) -> u32 {
+    let s = a as u64 + b as u64 + c as u64;
+    s.min(u32::MAX as u64) as u32
+}
+
 #[inline(always)]
 pub fn celt_pvq_u_lookup(n: u32, k: u32) -> u32 {
     let r = n.min(k) as usize;
     let c = n.max(k) as usize;
 
     if r >= CELT_PVQ_U_ROW.len() {
+        return compute_u(n, k);
+    }
+    if c > CELT_PVQ_U_CMAX[r] {
         return compute_u(n, k);
     }
     unsafe {
@@ -117,6 +132,9 @@ pub fn celt_pvq_u_lookup(n: u32, k: u32) -> u32 {
     }
 }
 
+/// Pulses per band the coder allocates at most (`CELT_MAX_PULSES` in libopus).
+/// The recurrence below carries one row of `u` per pulse plus the `k + 1` term
+/// `V(n, k)` reads, which is what `MAX_PVQ_U` sizes.
 const MAX_PVQ_K: usize = 128;
 const MAX_PVQ_U: usize = MAX_PVQ_K + 2;
 pub const MAX_PVQ_N: usize = 352;
@@ -128,18 +146,21 @@ pub fn ncwrs(n: u32, k: u32) -> u32 {
     if n == 1 {
         return if k > 0 { 2 } else { 1 };
     }
+    if k > MAX_PVQ_K as u32 {
+        return u32::MAX;
+    }
     let mut u = [0u32; MAX_PVQ_U];
     u[0] = 0;
     u[1] = 1;
     for ki in 2..=(k + 1) as usize {
-        u[ki] = (ki as u32 * 2).wrapping_sub(1);
+        u[ki] = ((ki as u32 * 2) as u64).saturating_sub(1) as u32;
     }
     let mut curr_n = n;
     while curr_n > 2 {
         unext(&mut u[1..], (k + 1) as usize, 1);
         curr_n -= 1;
     }
-    u[k as usize].wrapping_add(u[k as usize + 1])
+    u[k as usize].saturating_add(u[k as usize + 1])
 }
 
 fn compute_u(n: u32, k: u32) -> u32 {
@@ -149,11 +170,14 @@ fn compute_u(n: u32, k: u32) -> u32 {
     if n == 1 {
         return 1;
     }
+    if k > MAX_PVQ_K as u32 {
+        return u32::MAX;
+    }
     let mut u = [0u32; MAX_PVQ_U];
     u[0] = 0;
     u[1] = 1;
     for ki in 2..=(k + 1) as usize {
-        u[ki] = (ki as u32 * 2).wrapping_sub(1);
+        u[ki] = ((ki as u32 * 2) as u64).saturating_sub(1) as u32;
     }
     let mut curr_n = n;
     while curr_n > 2 {
@@ -170,13 +194,13 @@ pub fn celt_pvq_u(n: u32, k: u32) -> u32 {
 
 #[inline(always)]
 pub fn celt_pvq_v(n: u32, k: u32) -> u32 {
-    celt_pvq_u_lookup(n, k).wrapping_add(celt_pvq_u_lookup(n, k + 1))
+    celt_pvq_u_lookup(n, k).saturating_add(celt_pvq_u_lookup(n, k + 1))
 }
 
 fn unext(u: &mut [u32], len: usize, mut u0: u32) {
     let mut j = 1;
     while j < len {
-        let u1 = u[j].wrapping_add(u[j - 1]).wrapping_add(u0);
+        let u1 = saturating_add3(u[j], u[j - 1], u0);
         u[j - 1] = u0;
         u0 = u1;
         j += 1;
@@ -2477,4 +2501,73 @@ pub fn alg_unquant(
     exp_rotation(x, n, -1, stride, k, spread);
 
     mask
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `U(n, k)` from its recurrence, in `u64` so a value past `u32::MAX`
+    /// stays distinguishable from one that fits.
+    fn reference_u(max_n: usize, max_k: usize) -> Vec<Vec<u64>> {
+        let mut u = vec![vec![0u64; max_k + 1]; max_n + 1];
+        u[0][0] = 1;
+        for n in 1..=max_n {
+            for k in 1..=max_k {
+                u[n][k] = u[n - 1][k]
+                    .saturating_add(u[n][k - 1])
+                    .saturating_add(u[n - 1][k - 1]);
+            }
+        }
+        u
+    }
+
+    /// The columns a lookup is asked for: the pulse cap, plus the one past it
+    /// that `celt_pvq_v` reads.
+    const MAX_COLUMN: usize = MAX_PVQ_K + 1;
+
+    #[test]
+    fn a_codebook_size_is_the_one_its_recurrence_gives() {
+        // `CELT_PVQ_U_DATA` holds one row per `min(n, k)`, and each row covers
+        // its columns only as far as `CELT_PVQ_U_CMAX` names — the next row's
+        // block follows it in the same array. Both the encoder's `icwrs` and
+        // the decoder's `cwrsi` walk these sizes, so a lookup that answers
+        // with a different number than the recurrence leaves the range coder
+        // in a state a conforming decoder does not reproduce.
+        let u = reference_u(MAX_PVQ_N, MAX_COLUMN);
+        let mut checked = 0usize;
+        for n in 0..=MAX_PVQ_N {
+            for k in 0..=MAX_COLUMN {
+                let want = u[n][k];
+                if want > u32::MAX as u64 {
+                    continue;
+                }
+                assert_eq!(
+                    celt_pvq_u_lookup(n as u32, k as u32),
+                    want as u32,
+                    "U({n}, {k})"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 3_000, "only {checked} pairs of the domain fit u32");
+    }
+
+    #[test]
+    fn the_column_past_the_pulse_cap_answers_for_every_band_width() {
+        // `celt_pvq_v(n, MAX_PVQ_K)` reads `U(n, MAX_PVQ_K + 1)`, a column
+        // every row of the table from n = 6 up stops short of. The value
+        // there outgrows `u32` at that same width, so the answer is the
+        // recurrence's below it and a saturated size at and above it.
+        let u = reference_u(MAX_PVQ_N, MAX_COLUMN);
+        for n in 0..=MAX_PVQ_N {
+            let got = celt_pvq_u_lookup(n as u32, MAX_COLUMN as u32);
+            let want = u[n][MAX_COLUMN];
+            if want > u32::MAX as u64 {
+                assert_eq!(got, u32::MAX, "U({n}, {MAX_COLUMN}) past u32");
+            } else {
+                assert_eq!(got as u64, want, "U({n}, {MAX_COLUMN})");
+            }
+        }
+    }
 }
