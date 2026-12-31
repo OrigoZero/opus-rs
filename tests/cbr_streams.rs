@@ -123,7 +123,7 @@ struct Expected {
     min_ncc: Option<f64>,
 }
 
-#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+#[test]
 fn constant_bitrate_streams_keep_their_mode_sizes_and_fidelity() {
     // The stereo hybrid streams decode to a signal uncorrelated with their
     // source on origin/main as well (#14258), so their fidelity is held by
