@@ -272,7 +272,7 @@ fn kf_bfly2(fout: &mut [KissCpx], m: usize, n: usize) {
     if m == 1 {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         unsafe {
-            if std::arch::is_x86_feature_detected!("avx") {
+            if cfg!(target_feature = "avx") {
                 kf_bfly2_m1_avx(fout, n);
                 return;
             }
@@ -474,7 +474,7 @@ fn kf_bfly4(
     if m == 1 {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         unsafe {
-            if std::arch::is_x86_feature_detected!("avx") {
+            if cfg!(target_feature = "avx") {
                 kf_bfly4_m1_avx(fout, n);
                 return;
             }
@@ -500,7 +500,7 @@ fn kf_bfly4(
     } else {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         unsafe {
-            if std::arch::is_x86_feature_detected!("avx") {
+            if cfg!(target_feature = "avx") {
                 kf_bfly4_avx_inner(fout, twiddles, m, n, mm, fstride);
                 return;
             }
@@ -560,7 +560,7 @@ fn kf_bfly3(
 ) {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     unsafe {
-        if std::arch::is_x86_feature_detected!("avx") {
+        if cfg!(target_feature = "avx") {
             kf_bfly3_avx_inner(fout, fstride, twiddles, m, n, mm);
             return;
         }
@@ -623,7 +623,7 @@ fn kf_bfly5(
 ) {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     unsafe {
-        if std::arch::is_x86_feature_detected!("avx") {
+        if cfg!(target_feature = "avx") {
             kf_bfly5_avx_inner(fout, fstride, twiddles, m, n, mm);
             return;
         }

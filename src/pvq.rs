@@ -738,7 +738,7 @@ pub fn pvq_search(x: &[f32], y: &mut [i32], k: i32, n: usize) {
     }
 
     #[cfg(target_arch = "x86_64")]
-    if k > 4 && std::arch::is_x86_feature_detected!("avx2") {
+    if k > 4 && cfg!(target_feature = "avx2") {
         unsafe {
             pvq_search_avx2(x, y, k, n);
         }
@@ -1271,7 +1271,7 @@ fn pvq_search_scalar(x: &[f32], y: &mut [i32], k: i32, n: usize) {
     let sum = unsafe { pvq_search_scalar_init_neon(x, n, &mut abs_x, &mut sign_x) };
     #[cfg(all(not(target_arch = "aarch64"), target_arch = "x86_64"))]
     let sum = unsafe {
-        if std::arch::is_x86_feature_detected!("avx2") {
+        if cfg!(target_feature = "avx2") {
             pvq_search_scalar_init_avx2(x, n, &mut abs_x, &mut sign_x)
         } else {
             let mut s = 0.0f32;
@@ -2196,7 +2196,7 @@ pub fn renormalise_vector(x: &mut [f32], n: usize, gain: f32) {
     }
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        if n >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+        if n >= 8 && cfg!(target_feature = "avx2") {
             renormalise_vector_avx2(x, n, gain);
             return;
         }
@@ -2271,7 +2271,7 @@ unsafe fn alg_quant_resynth_neon(y: &[i32], x: &mut [f32], n: usize, gain: f32) 
 fn alg_quant_resynth_scalar(y: &[i32], x: &mut [f32], n: usize, gain: f32) {
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        if std::arch::is_x86_feature_detected!("avx2") {
+        if cfg!(target_feature = "avx2") {
             alg_quant_resynth_avx2(y, x, n, gain);
             return;
         }

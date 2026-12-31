@@ -4,7 +4,7 @@ use crate::celt_lpc::{autocorr, lpc};
 pub fn inner_prod(x: &[f32], y: &[f32], n: usize) -> f32 {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     unsafe {
-        if std::arch::is_x86_feature_detected!("avx") {
+        if cfg!(target_feature = "avx") {
             return inner_prod_avx(x, y, n);
         }
     }
@@ -32,7 +32,7 @@ pub fn inner_prod(x: &[f32], y: &[f32], n: usize) -> f32 {
 pub fn dual_inner_prod(x: &[f32], y1: &[f32], y2: &[f32], n: usize) -> (f32, f32) {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     unsafe {
-        if std::arch::is_x86_feature_detected!("avx") {
+        if cfg!(target_feature = "avx") {
             return dual_inner_prod_avx(x, y1, y2, n);
         }
     }
@@ -62,7 +62,7 @@ pub fn dual_inner_prod(x: &[f32], y1: &[f32], y2: &[f32], n: usize) -> (f32, f32
 pub fn pitch_xcorr(x: &[f32], y: &[f32], xcorr: &mut [f32], len: usize, max_pitch: usize) {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     unsafe {
-        if std::arch::is_x86_feature_detected!("avx") {
+        if cfg!(target_feature = "avx") {
             return pitch_xcorr_avx(x, y, xcorr, len, max_pitch);
         }
     }
@@ -894,7 +894,7 @@ fn find_best_pitch(
     };
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     let mut syy = unsafe {
-        if std::arch::is_x86_feature_detected!("avx") {
+        if cfg!(target_feature = "avx") {
             use std::arch::x86_64::*;
             let mut acc0 = _mm256_setzero_ps();
             let mut acc1 = _mm256_setzero_ps();

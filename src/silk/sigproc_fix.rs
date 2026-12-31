@@ -148,7 +148,7 @@ fn xcorr_kernel_c(x: &[i16], y: &[i16], sum: &mut [i32; 4], len: usize) {
         }
     }
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
+    if cfg!(target_feature = "avx2") {
         unsafe { xcorr_kernel_avx2(x, y, sum, len) };
         return;
     }
@@ -423,7 +423,7 @@ pub fn silk_sum_sqr_shift(energy: &mut i32, shift: &mut i32, x: &[i16], len: usi
         nrg = unsafe { silk_sum_sqr_shift_neon(x, len, shft) };
     }
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
+    if cfg!(target_feature = "avx2") {
         nrg = unsafe { silk_sum_sqr_shift_avx2(x, len, shft) };
     } else {
         nrg = 0;
@@ -502,7 +502,7 @@ pub fn silk_inner_prod_aligned(ptr1: &[i16], ptr2: &[i16], len: usize) -> i32 {
         silk_inner_prod_aligned_neon(ptr1, ptr2, len)
     }
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
+    if cfg!(target_feature = "avx2") {
         return unsafe { silk_inner_prod_aligned_avx2(ptr1, ptr2, len) };
     }
     #[cfg(not(target_arch = "aarch64"))]
@@ -921,7 +921,7 @@ pub fn silk_lpc_analysis_filter(
     assert!(d <= len);
 
     #[cfg(target_arch = "x86_64")]
-    if d <= 16 && is_x86_feature_detected!("avx2") {
+    if d <= 16 && cfg!(target_feature = "avx2") {
         unsafe {
             silk_lpc_analysis_filter_avx2(out, input, b, len, d);
         }

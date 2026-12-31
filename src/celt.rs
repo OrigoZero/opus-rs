@@ -61,7 +61,7 @@ unsafe fn sum_abs_neon(x: &[f32], n: usize) -> f32 {
 fn sum_abs(x: &[f32]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        if std::arch::is_x86_feature_detected!("avx") {
+        if cfg!(target_feature = "avx") {
             return sum_abs_avx(x, x.len());
         }
     }
@@ -215,7 +215,7 @@ fn transient_analysis(
 fn l1_metric(tmp: &[f32], n: usize, lm: i32, bias: f32) -> f32 {
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        if n >= 16 && std::arch::is_x86_feature_detected!("avx") {
+        if n >= 16 && cfg!(target_feature = "avx") {
             return l1_metric_avx(tmp, n, lm, bias);
         }
     }
@@ -615,7 +615,7 @@ fn comb_filter_const(
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     unsafe {
-        if std::arch::is_x86_feature_detected!("avx") {
+        if cfg!(target_feature = "avx") {
             comb_filter_const_avx(y, x, y_idx, x_idx, t, n, g10, g11, g12);
             return;
         }

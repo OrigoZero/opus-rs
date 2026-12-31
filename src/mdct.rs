@@ -157,7 +157,7 @@ impl MdctLookup {
 
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         unsafe {
-            if std::arch::is_x86_feature_detected!("avx") {
+            if cfg!(target_feature = "avx") {
                 mdct_pre_rotation_avx(f, f2, trig, &st.bitrev[..n4], n4, scale);
             } else {
                 for i in 0..n4 {
@@ -200,7 +200,7 @@ impl MdctLookup {
 
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         unsafe {
-            if std::arch::is_x86_feature_detected!("avx") {
+            if cfg!(target_feature = "avx") {
                 mdct_post_rotation_avx(f2, trig, output, n4, n2, stride);
             } else {
                 for i in 0..n4 {
@@ -266,7 +266,7 @@ impl MdctLookup {
 
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         unsafe {
-            if std::arch::is_x86_feature_detected!("avx") {
+            if cfg!(target_feature = "avx") {
                 mdct_backward_pre_rotation_avx(input, f2, trig, &st.bitrev[..n4], n4, n2, stride);
             } else {
                 for i in 0..n4 {
@@ -313,7 +313,7 @@ impl MdctLookup {
 
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         unsafe {
-            if std::arch::is_x86_feature_detected!("avx") {
+            if cfg!(target_feature = "avx") {
                 mdct_backward_post_rotation_avx(f2, trig, output, n4, n2, overlap2);
             } else {
                 for i in 0..((n4 + 1) >> 1) {
@@ -378,7 +378,7 @@ impl MdctLookup {
 
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         unsafe {
-            if std::arch::is_x86_feature_detected!("avx") {
+            if cfg!(target_feature = "avx") {
                 mdct_tdac_avx(output, window, overlap);
             } else {
                 for i in 0..overlap2 {

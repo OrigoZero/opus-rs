@@ -206,7 +206,7 @@ pub fn haar1(x: &mut [f32], n0: usize, stride: usize) {
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     unsafe {
-        if stride == 1 && n0 >= 16 && is_x86_feature_detected!("avx") {
+        if stride == 1 && n0 >= 16 && cfg!(target_feature = "avx") {
             haar1_avx(x, n0);
             return;
         }
@@ -2559,7 +2559,7 @@ pub fn compute_band_energies(
     let frame_size = m.short_mdct_size << lm;
 
     #[cfg(target_arch = "x86_64")]
-    let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    let use_avx2 = cfg!(target_feature = "avx2");
 
     for c in 0..channels {
         let ch = &x[c * frame_size..(c + 1) * frame_size];
@@ -2629,7 +2629,7 @@ pub fn normalise_bands(
     let lm = m_val.trailing_zeros() as usize;
     let frame_size = m.short_mdct_size << lm;
     #[cfg(target_arch = "x86_64")]
-    let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    let use_avx2 = cfg!(target_feature = "avx2");
     for c in 0..channels {
         for i in 0..end {
             let base = c * frame_size + ((m.e_bands[i] as usize) << lm);
@@ -2728,7 +2728,7 @@ pub fn denormalise_bands(
     let lm = m_val.trailing_zeros() as usize;
     let frame_size = m.short_mdct_size << lm;
     #[cfg(target_arch = "x86_64")]
-    let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    let use_avx2 = cfg!(target_feature = "avx2");
 
     for c in 0..channels {
         for i in start..end {
@@ -2902,7 +2902,7 @@ pub fn renormalise_vector(x: &mut [f32], n: usize, gain: f32) {
     }
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        if n >= 16 && std::arch::is_x86_feature_detected!("avx2") {
+        if n >= 16 && cfg!(target_feature = "avx2") {
             renormalise_vector_avx2(x, n, gain);
             return;
         }
